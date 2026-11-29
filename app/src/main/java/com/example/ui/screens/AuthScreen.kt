@@ -60,7 +60,9 @@ import com.example.auth.onGoogleSignInClicked
 @Composable
 fun AuthScreen(
     onAuthSuccess: () -> Unit,
-    onDismiss: (() -> Unit)? = null
+    onDismiss: (() -> Unit)? = null,
+    sessionNotice: String? = null,
+    runAutoSignInOnLaunch: Boolean = false
 ) {
     if (onDismiss != null) {
         BackHandler(onBack = onDismiss)
@@ -70,16 +72,18 @@ fun AuthScreen(
     val credentialManager = remember(context) { CredentialManager.create(context) }
 
     var isLoading by remember { mutableStateOf(false) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var errorMessage by remember(sessionNotice) { mutableStateOf(sessionNotice) }
 
-    LaunchedEffect(Unit) {
-        attemptAutoSignIn(
-            context = context,
-            credentialManager = credentialManager,
-            onAuthSuccess = onAuthSuccess,
-            onUnauthenticated = {},
-            scope = scope
-        )
+    LaunchedEffect(runAutoSignInOnLaunch) {
+        if (runAutoSignInOnLaunch) {
+            attemptAutoSignIn(
+                context = context,
+                credentialManager = credentialManager,
+                onAuthSuccess = onAuthSuccess,
+                onUnauthenticated = {},
+                scope = scope
+            )
+        }
     }
 
     Box(

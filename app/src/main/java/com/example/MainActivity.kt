@@ -40,6 +40,7 @@ import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.VolunteerActivism
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -96,7 +97,8 @@ import android.content.Intent
 import com.example.ads.AdMobAdaptiveBanner
 import com.example.ads.AdMobManager
 import com.example.audio.IndianClassicalAmbientEngine
-import com.example.auth.performGoogleSignOut
+import com.example.auth.AuthSessionManager
+import com.example.auth.AuthSessionState
 import com.example.data.NarrationStage
 import com.example.data.PartnerPlacementType
 import com.example.data.ShlokaContent
@@ -115,9 +117,7 @@ import com.example.data.VoicePlaybackStatus
 import com.example.ui.theme.GitaBodhTheme
 import com.example.viewmodel.DataUiState
 import com.example.viewmodel.GitaViewModel
-import com.google.firebase.Firebase
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.auth
+import kotlinx.coroutines.launch
 
 private enum class MainTab(
     val labelRes: Int,
@@ -135,6 +135,7 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var ambientEngine: IndianClassicalAmbientEngine
     private lateinit var adMobManager: AdMobManager
+    private lateinit var authSessionManager: AuthSessionManager
     private var pendingDeepLinkShlokaId by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -150,6 +151,7 @@ class MainActivity : ComponentActivity() {
 
         ambientEngine = IndianClassicalAmbientEngine()
         adMobManager = AdMobManager(applicationContext)
+        authSessionManager = AuthSessionManager(applicationContext)
         runCatching { adMobManager.initializeWithConsent(this) }
 
         setContent {
@@ -157,6 +159,7 @@ class MainActivity : ComponentActivity() {
                 activity = this,
                 ambientEngine = ambientEngine,
                 adMobManager = adMobManager,
+                authSessionManager = authSessionManager,
                 deepLinkShlokaId = pendingDeepLinkShlokaId,
                 onConsumeDeepLink = { pendingDeepLinkShlokaId = null }
             )
@@ -173,6 +176,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        if (::authSessionManager.isInitialized) {
+            authSessionManager.release()
+        }
         if (::ambientEngine.isInitialized) {
             ambientEngine.release()
         }
@@ -184,14 +190,38 @@ private fun GitaBodhRoot(
     activity: MainActivity,
     ambientEngine: IndianClassicalAmbientEngine,
     adMobManager: AdMobManager,
+    authSessionManager: AuthSessionManager,
     deepLinkShlokaId: String?,
     onConsumeDeepLink: () -> Unit
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner, ambientEngine) {
+    val scope = rememberCoroutineScope()
+    val credentialManager = remember(activity) { runCatching { CredentialManager.create(activity) }.getOrNull() }
+    val sessionState by authSessionManager.sessionState.collectAsStateWithLifecycle()
+    var skippedAuthForSession by rememberSaveable { mutableStateOf(false) }
+
+    // Cold-start persistent session validation / silent Credential Manager restore
+    LaunchedEffect(authSessionManager, credentialManager) {
+        authSessionManager.restoreOrValidateSession(
+            activityContext = activity,
+            credentialManager = credentialManager,
+            forceCheck = true
+        )
+    }
+
+    DisposableEffect(lifecycleOwner, ambientEngine, authSessionManager, credentialManager) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START -> ambientEngine.onAppForeground()
+                Lifecycle.Event.ON_START -> {
+                    ambientEngine.onAppForeground()
+                    scope.launch {
+                        authSessionManager.restoreOrValidateSession(
+                            activityContext = activity,
+                            credentialManager = credentialManager,
+                            forceCheck = false
+                        )
+                    }
+                }
                 Lifecycle.Event.ON_STOP -> ambientEngine.onAppBackground()
                 else -> Unit
             }
@@ -200,60 +230,115 @@ private fun GitaBodhRoot(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val firebaseAuth = remember { runCatching { Firebase.auth }.getOrNull() }
-    var currentUser by remember { mutableStateOf(firebaseAuth?.currentUser) }
-    var skippedAuthForSession by rememberSaveable { mutableStateOf(false) }
-
-    DisposableEffect(firebaseAuth) {
-        if (firebaseAuth == null) {
-            onDispose {}
-        } else {
-            val listener = FirebaseAuth.AuthStateListener { auth ->
-                currentUser = auth.currentUser
-                if (auth.currentUser != null) {
-                    skippedAuthForSession = false
-                }
-            }
-            firebaseAuth.addAuthStateListener(listener)
-            onDispose { firebaseAuth.removeAuthStateListener(listener) }
+    LaunchedEffect(sessionState) {
+        if (sessionState is AuthSessionState.Authenticated) {
+            skippedAuthForSession = false
         }
     }
 
-    if (currentUser == null && !skippedAuthForSession) {
-        GitaBodhTheme(darkTheme = false) {
-            Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                AuthScreen(
-                    onAuthSuccess = {
-                        currentUser = firebaseAuth?.currentUser
-                        skippedAuthForSession = false
-                    },
-                    onDismiss = { skippedAuthForSession = true }
-                )
+    when (val state = sessionState) {
+        is AuthSessionState.Restoring -> {
+            GitaBodhTheme(darkTheme = false) {
+                Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            Text(
+                                text = "॥ गीता बोध ॥",
+                                style = MaterialTheme.typography.headlineMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(32.dp),
+                                color = MaterialTheme.colorScheme.primary,
+                                strokeWidth = 3.dp
+                            )
+                        }
+                    }
+                }
             }
         }
-    } else {
-        val isSignedIn = currentUser != null
-        val sessionKey = currentUser?.uid ?: "guest_preview"
-        val userEmail = currentUser?.email
-        key(sessionKey) {
-            val viewModel: GitaViewModel = viewModel(
-                key = sessionKey,
-                factory = GitaViewModel.Factory(
-                    context = activity.applicationContext,
-                    isAuthenticated = isSignedIn,
-                    ambientEngine = ambientEngine,
-                    adMobManager = adMobManager
+
+        is AuthSessionState.Unauthenticated -> {
+            if (!skippedAuthForSession) {
+                GitaBodhTheme(darkTheme = false) {
+                    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                        AuthScreen(
+                            onAuthSuccess = {
+                                authSessionManager.onInteractiveSignInSucceeded()
+                                skippedAuthForSession = false
+                            },
+                            onDismiss = { skippedAuthForSession = true },
+                            sessionNotice = state.noticeMessage,
+                            runAutoSignInOnLaunch = false
+                        )
+                    }
+                }
+            } else {
+                val sessionKey = "guest_preview"
+                key(sessionKey) {
+                    val viewModel: GitaViewModel = viewModel(
+                        key = sessionKey,
+                        factory = GitaViewModel.Factory(
+                            context = activity.applicationContext,
+                            isAuthenticated = false,
+                            ambientEngine = ambientEngine,
+                            adMobManager = adMobManager
+                        )
+                    )
+                    GitaBodhApp(
+                        activity = activity,
+                        isSignedIn = false,
+                        userEmail = null,
+                        viewModel = viewModel,
+                        deepLinkShlokaId = deepLinkShlokaId,
+                        onConsumeDeepLink = onConsumeDeepLink,
+                        onRequestSignIn = { skippedAuthForSession = false },
+                        onSignOut = {
+                            scope.launch {
+                                authSessionManager.signOutExplicitly(credentialManager)
+                                skippedAuthForSession = false
+                            }
+                        }
+                    )
+                }
+            }
+        }
+
+        is AuthSessionState.Authenticated -> {
+            val uid = state.user.uid
+            val userEmail = state.user.email
+            key(uid) {
+                val viewModel: GitaViewModel = viewModel(
+                    key = uid,
+                    factory = GitaViewModel.Factory(
+                        context = activity.applicationContext,
+                        isAuthenticated = true,
+                        ambientEngine = ambientEngine,
+                        adMobManager = adMobManager
+                    )
                 )
-            )
-            GitaBodhApp(
-                activity = activity,
-                isSignedIn = isSignedIn,
-                userEmail = userEmail,
-                viewModel = viewModel,
-                deepLinkShlokaId = deepLinkShlokaId,
-                onConsumeDeepLink = onConsumeDeepLink,
-                onRequestSignIn = { skippedAuthForSession = false }
-            )
+                GitaBodhApp(
+                    activity = activity,
+                    isSignedIn = true,
+                    userEmail = userEmail,
+                    viewModel = viewModel,
+                    deepLinkShlokaId = deepLinkShlokaId,
+                    onConsumeDeepLink = onConsumeDeepLink,
+                    onRequestSignIn = { skippedAuthForSession = false },
+                    onSignOut = {
+                        scope.launch {
+                            authSessionManager.signOutExplicitly(credentialManager)
+                            skippedAuthForSession = false
+                        }
+                    }
+                )
+            }
         }
     }
 }
@@ -267,12 +352,9 @@ private fun GitaBodhApp(
     viewModel: GitaViewModel,
     deepLinkShlokaId: String?,
     onConsumeDeepLink: () -> Unit,
-    onRequestSignIn: () -> Unit
+    onRequestSignIn: () -> Unit,
+    onSignOut: () -> Unit
 ) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { runCatching { CredentialManager.create(context) }.getOrNull() }
-
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
     val bookmarksState by viewModel.bookmarksState.collectAsStateWithLifecycle()
@@ -698,16 +780,7 @@ private fun GitaBodhApp(
                 onSignOut = {
                     showSoundSettings = false
                     viewModel.stopVoiceNarration()
-                    if (credentialManager != null) {
-                        performGoogleSignOut(
-                            credentialManager = credentialManager,
-                            scope = scope,
-                            onSignOutComplete = { onRequestSignIn() }
-                        )
-                    } else {
-                        runCatching { Firebase.auth.signOut() }
-                        onRequestSignIn()
-                    }
+                    onSignOut()
                 },
                 onDismiss = { showSoundSettings = false }
             )

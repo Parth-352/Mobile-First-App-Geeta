@@ -29,6 +29,8 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     else -> null
 }
 
+internal fun Context.findActivityOrSelf(): Context = findActivity() ?: this
+
 /**
  * Silent auto sign-in on app startup using a single GetGoogleIdOption per request.
  */
@@ -62,11 +64,14 @@ fun attemptAutoSignIn(
 
     scope.launch {
         try {
-            val activityContext = context.findActivity() ?: context
+            val activityContext = context.findActivityOrSelf()
             val cred = credentialManager.getCredential(activityContext, request).credential
             if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
-                Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
+                val result = Firebase.auth.signInWithCredential(
+                    GoogleAuthProvider.getCredential(token, null)
+                ).await()
+                runCatching { result.user?.getIdToken(false)?.await() }
                 onAuthSuccess()
             } else {
                 onUnauthenticated()
@@ -102,11 +107,15 @@ fun onGoogleSignInClicked(
 
     scope.launch {
         try {
-            val activityContext = context.findActivity() ?: context
+            val activityContext = context.findActivityOrSelf()
             val cred = credentialManager.getCredential(activityContext, request).credential
             if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
-                Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
+                val result = Firebase.auth.signInWithCredential(
+                    GoogleAuthProvider.getCredential(token, null)
+                ).await()
+                // Warm up the fresh Firebase ID token immediately before navigating to Firestore screens.
+                runCatching { result.user?.getIdToken(false)?.await() }
                 onAuthSuccess()
             } else {
                 onAuthError("Unexpected credential type returned.")

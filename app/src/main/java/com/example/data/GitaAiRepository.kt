@@ -3,6 +3,9 @@ package com.example.data
 import android.util.Log
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.HarmBlockThreshold
+import com.google.firebase.ai.type.HarmCategory
+import com.google.firebase.ai.type.SafetySetting
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
@@ -99,6 +102,13 @@ class GitaAiRepository {
         )
     )
 
+    private val scriptureSafetySettings = listOf(
+        SafetySetting(HarmCategory.HARASSMENT, HarmBlockThreshold.ONLY_HIGH),
+        SafetySetting(HarmCategory.HATE_SPEECH, HarmBlockThreshold.ONLY_HIGH),
+        SafetySetting(HarmCategory.SEXUALLY_EXPLICIT, HarmBlockThreshold.ONLY_HIGH),
+        SafetySetting(HarmCategory.DANGEROUS_CONTENT, HarmBlockThreshold.ONLY_HIGH)
+    )
+
     // Ultra-fast Gemini 3.5 Flash-Lite model prevents 60s timeouts on structured Marathi shloka generation
     private val shlokaModel by lazy {
         Firebase.ai.generativeModel(
@@ -108,7 +118,8 @@ class GitaAiRepository {
                 maxOutputTokens = 2048
                 responseMimeType = "application/json"
                 responseSchema = shlokaSchema
-            }
+            },
+            safetySettings = scriptureSafetySettings
         )
     }
 
@@ -133,7 +144,8 @@ class GitaAiRepository {
                 maxOutputTokens = 1400
                 responseMimeType = "application/json"
                 responseSchema = askGitaSchema
-            }
+            },
+            safetySettings = scriptureSafetySettings
         )
     }
 
@@ -159,7 +171,8 @@ class GitaAiRepository {
                 maxOutputTokens = 1200
                 responseMimeType = "application/json"
                 responseSchema = previewBatchSchema
-            }
+            },
+            safetySettings = scriptureSafetySettings
         )
     }
 

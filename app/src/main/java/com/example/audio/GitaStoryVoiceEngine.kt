@@ -10,9 +10,13 @@ import com.example.data.ShlokaContent
 import com.example.data.local.GitaCacheRepository
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.HarmBlockThreshold
+import com.google.firebase.ai.type.HarmCategory
 import com.google.firebase.ai.type.InlineDataPart
 import com.google.firebase.ai.type.PublicPreviewAPI
 import com.google.firebase.ai.type.ResponseModality
+import com.google.firebase.ai.type.ResponseStoppedException
+import com.google.firebase.ai.type.SafetySetting
 import com.google.firebase.ai.type.SpeechConfig
 import com.google.firebase.ai.type.Voice
 import com.google.firebase.ai.type.generationConfig
@@ -68,6 +72,13 @@ class GitaStoryVoiceEngine(
         return "qa_${safeKey}_${persona.apiVoiceName}"
     }
 
+    private val scriptureSafetySettings = listOf(
+        SafetySetting(HarmCategory.HARASSMENT, HarmBlockThreshold.ONLY_HIGH),
+        SafetySetting(HarmCategory.HATE_SPEECH, HarmBlockThreshold.ONLY_HIGH),
+        SafetySetting(HarmCategory.SEXUALLY_EXPLICIT, HarmBlockThreshold.ONLY_HIGH),
+        SafetySetting(HarmCategory.DANGEROUS_CONTENT, HarmBlockThreshold.ONLY_HIGH)
+    )
+
     @OptIn(PublicPreviewAPI::class)
     private fun createTtsModel(voicePersona: GitaVoicePersona) =
         Firebase.ai.generativeModel(
@@ -77,7 +88,8 @@ class GitaStoryVoiceEngine(
                 speechConfig = SpeechConfig(
                     voice = Voice(voicePersona.apiVoiceName)
                 )
-            }
+            },
+            safetySettings = scriptureSafetySettings
         )
 
     /**
@@ -143,8 +155,10 @@ class GitaStoryVoiceEngine(
 
         // Slow path: Synthesize via TTS, write atomically, and record metadata in Room
         val prompt = buildStageDirectorPrompt(shloka, stage)
+        val fallbackPrompt = buildNeutralStageFallbackPrompt(shloka, stage)
         synthesizeAndIndexAudio(
             prompt = prompt,
+            fallbackPrompt = fallbackPrompt,
             cacheKey = key,
             shlokaId = shloka.id,
             chapter = shloka.chapter,
@@ -205,8 +219,16 @@ class GitaStoryVoiceEngine(
             appendLine()
             appendLine(marathiText)
         }
+        val fallbackPrompt = buildString {
+            appendLine("Read this peaceful spiritual passage from Shrimad Bhagavad Gita aloud calmly:")
+            appendLine()
+            appendLine(sanskritVerse.take(260))
+            appendLine()
+            appendLine(marathiText.take(700))
+        }
         synthesizeAndIndexAudio(
             prompt = prompt,
+            fallbackPrompt = fallbackPrompt,
             cacheKey = fullKey,
             shlokaId = fullKey,
             chapter = 0,
@@ -219,6 +241,7 @@ class GitaStoryVoiceEngine(
 
     private suspend fun synthesizeAndIndexAudio(
         prompt: String,
+        fallbackPrompt: String? = null,
         cacheKey: String,
         shlokaId: String,
         chapter: Int,
@@ -227,67 +250,90 @@ class GitaStoryVoiceEngine(
         persona: GitaVoicePersona,
         targetFile: File
     ): Result<File> {
-        return try {
-            val model = createTtsModel(persona)
-            val response = withTimeout(60_000L) {
-                model.generateContent(prompt)
+        val promptsToTry = buildList {
+            add(prompt)
+            if (!fallbackPrompt.isNullOrBlank() && fallbackPrompt != prompt) {
+                add(fallbackPrompt)
             }
+        }
+        val model = createTtsModel(persona)
+        var lastStoppedException: ResponseStoppedException? = null
 
-            val inlinePart = response.candidates
-                .firstOrNull()
-                ?.content
-                ?.parts
-                ?.filterIsInstance<InlineDataPart>()
-                ?.firstOrNull()
+        for ((attemptIndex, currentPrompt) in promptsToTry.withIndex()) {
+            try {
+                val response = withTimeout(60_000L) {
+                    model.generateContent(currentPrompt)
+                }
 
-            if (inlinePart == null || inlinePart.inlineData.isEmpty()) {
+                val inlinePart = response.candidates
+                    .firstOrNull()
+                    ?.content
+                    ?.parts
+                    ?.filterIsInstance<InlineDataPart>()
+                    ?.firstOrNull()
+
+                if (inlinePart == null || inlinePart.inlineData.isEmpty()) {
+                    if (attemptIndex < promptsToTry.lastIndex) {
+                        Log.w(TAG, "TTS attempt ${attemptIndex + 1} returned empty audio, retrying with neutral prompt.")
+                        continue
+                    }
+                    return Result.failure(
+                        IllegalStateException("आवाज तयार होऊ शकला नाही. कृपया पुन्हा प्रयत्न करा.")
+                    )
+                }
+
+                val rawBytes = inlinePart.inlineData
+                val mimeType = inlinePart.mimeType.lowercase()
+                val wavBytes = if (mimeType.contains("wav") && hasWavHeader(rawBytes)) {
+                    rawBytes
+                } else {
+                    val sampleRate = extractSampleRateFromMime(mimeType) ?: DEFAULT_PCM_SAMPLE_RATE
+                    wrapPcm16MonoAsWav(rawBytes, sampleRate)
+                }
+
+                // Atomic write avoids partial/corrupt audio files on slow or interrupted sessions
+                val tempFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
+                tempFile.writeBytes(wavBytes)
+                if (targetFile.exists()) targetFile.delete()
+                if (!tempFile.renameTo(targetFile)) {
+                    targetFile.writeBytes(wavBytes)
+                    tempFile.delete()
+                }
+
+                val info = readWavHeaderInfo(targetFile)
+                cacheRepository.recordCachedAudio(
+                    cacheKey = cacheKey,
+                    shlokaId = shlokaId,
+                    chapter = chapter,
+                    verse = verse,
+                    stage = stage,
+                    persona = persona,
+                    file = targetFile,
+                    durationMs = info.durationMs,
+                    sampleRateHz = info.sampleRateHz
+                )
+                return Result.success(targetFile)
+            } catch (e: ResponseStoppedException) {
+                lastStoppedException = e
+                Log.w(TAG, "TTS attempt ${attemptIndex + 1} stopped by filter (${e.message}); retrying if fallback exists.")
+                if (attemptIndex < promptsToTry.lastIndex) continue
+            } catch (e: TimeoutCancellationException) {
+                Log.e(TAG, "TTS synthesis timed out", e)
+                return Result.failure(Exception("आवाज तयार होण्यास जास्त वेळ लागला. कृपया पुन्हा प्रयत्न करा."))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "TTS synthesis failed", e)
                 return Result.failure(
-                    IllegalStateException("आवाज तयार होऊ शकला नाही. कृपया पुन्हा प्रयत्न करा.")
+                    Exception(e.localizedMessage ?: "मृदू आवाज तयार करताना त्रुटी आली.")
                 )
             }
-
-            val rawBytes = inlinePart.inlineData
-            val mimeType = inlinePart.mimeType.lowercase()
-            val wavBytes = if (mimeType.contains("wav") && hasWavHeader(rawBytes)) {
-                rawBytes
-            } else {
-                val sampleRate = extractSampleRateFromMime(mimeType) ?: DEFAULT_PCM_SAMPLE_RATE
-                wrapPcm16MonoAsWav(rawBytes, sampleRate)
-            }
-
-            // Atomic write avoids partial/corrupt audio files on slow or interrupted sessions
-            val tempFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
-            tempFile.writeBytes(wavBytes)
-            if (targetFile.exists()) targetFile.delete()
-            if (!tempFile.renameTo(targetFile)) {
-                targetFile.writeBytes(wavBytes)
-                tempFile.delete()
-            }
-
-            val info = readWavHeaderInfo(targetFile)
-            cacheRepository.recordCachedAudio(
-                cacheKey = cacheKey,
-                shlokaId = shlokaId,
-                chapter = chapter,
-                verse = verse,
-                stage = stage,
-                persona = persona,
-                file = targetFile,
-                durationMs = info.durationMs,
-                sampleRateHz = info.sampleRateHz
-            )
-            Result.success(targetFile)
-        } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "TTS synthesis timed out", e)
-            Result.failure(Exception("आवाज तयार होण्यास जास्त वेळ लागला. कृपया पुन्हा प्रयत्न करा."))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "TTS synthesis failed", e)
-            Result.failure(
-                Exception(e.localizedMessage ?: "मृदू आवाज तयार करताना त्रुटी आली.")
-            )
         }
+
+        Log.e(TAG, "TTS synthesis stopped after fallback attempt", lastStoppedException)
+        return Result.failure(
+            Exception("या भागाचा आवाज तयार करताना अडचण आली. कृपया पुन्हा प्रयत्न करा किंवा पुढील टप्पा ऐका.")
+        )
     }
 
     fun playAudioFile(
@@ -424,16 +470,16 @@ class GitaStoryVoiceEngine(
     private fun buildStageDirectorPrompt(shloka: ShlokaContent, stage: NarrationStage): String {
         return when (stage) {
             NarrationStage.SANSKRIT -> buildString {
-                appendLine("Speak strictly the Sanskrit text below in a very soft, gentle, serene, melodious female devotional voice.")
-                appendLine("Chant slowly and clearly with graceful pauses at each danda (।) and double danda (॥). Do not add any extra words.")
+                appendLine("Read aloud this classical Shrimad Bhagavad Gita Sanskrit verse in a soft, serene, devotional voice.")
+                appendLine("Chant slowly and clearly with gentle pauses at each danda (।) and double danda (॥). Read only the verse text below:")
                 appendLine()
                 appendLine("अध्याय ${shloka.chapter}, श्लोक ${shloka.verse}।")
                 appendLine(shloka.sanskritDevanagari)
             }
 
             NarrationStage.MARATHI_MEANING -> buildString {
-                appendLine("Speak the Marathi translation and teachings below in a very soft, gentle, warm, soothing female voice.")
-                appendLine("Use natural, clear Marathi pronunciation with calm, comforting pacing and expressive warmth. Speak only the given Marathi content.")
+                appendLine("Read aloud this calm Marathi explanation of a classical Shrimad Bhagavad Gita verse in a warm, gentle, soothing voice.")
+                appendLine("Use clear natural Marathi pronunciation and peaceful pacing. Read only the Marathi text below:")
                 appendLine()
                 appendLine("मराठी अर्थ:")
                 appendLine(shloka.marathiMeaning)
@@ -445,8 +491,8 @@ class GitaStoryVoiceEngine(
             }
 
             NarrationStage.SEEKH_AND_EXAMPLES -> buildString {
-                appendLine("Narrate this Marathi moral story (बोधकथा) and everyday real-life examples in a very soft, gentle, expressive female storytelling voice.")
-                appendLine("Bring warmth, delicate pauses, and heartfelt emotion to the story so it feels soothing and deeply inspiring. Speak only the given Marathi text.")
+                appendLine("Read aloud this peaceful Marathi moral story (बोधकथा) and everyday life reflections inspired by the Shrimad Bhagavad Gita in a warm, gentle storytelling voice.")
+                appendLine("Read only the Marathi text below:")
                 appendLine()
                 appendLine("बोधकथा: ${shloka.seekhStory.title}।")
                 appendLine(shloka.seekhStory.setup)
@@ -457,6 +503,29 @@ class GitaStoryVoiceEngine(
                 shloka.realLifeExamples.forEach { ex ->
                     appendLine("${ex.domainLabel} — ${ex.title}: ${ex.situation} ${ex.gitaApplication} ${ex.outcome}")
                 }
+            }
+
+            NarrationStage.IDLE -> shloka.sanskritDevanagari
+        }
+    }
+
+    private fun buildNeutralStageFallbackPrompt(shloka: ShlokaContent, stage: NarrationStage): String {
+        return when (stage) {
+            NarrationStage.SANSKRIT -> buildString {
+                appendLine("Read aloud in a calm devotional voice:")
+                appendLine(shloka.sanskritDevanagari)
+            }
+
+            NarrationStage.MARATHI_MEANING -> buildString {
+                appendLine("Read aloud calmly in Marathi:")
+                appendLine(shloka.marathiMeaning)
+            }
+
+            NarrationStage.SEEKH_AND_EXAMPLES -> buildString {
+                appendLine("Read aloud this short Marathi moral reflection calmly:")
+                appendLine(shloka.seekhStory.title)
+                appendLine(shloka.seekhStory.moralLesson)
+                shloka.keyTeachings.firstOrNull()?.let { appendLine(it) }
             }
 
             NarrationStage.IDLE -> shloka.sanskritDevanagari
