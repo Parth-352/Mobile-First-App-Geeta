@@ -42,7 +42,7 @@ jobs:
           fi
 
       - name: Build Debug APK
-        run: gradle :app:assembleDebug --no-daemon
+        run: gradle :app:assembleDebug --no-daemon -Pkotlin.incremental=false
 
       - name: Rename APK for Mobile Download
         run: cp app/build/outputs/apk/debug/app-debug.apk GitaBodh-debug.apk
