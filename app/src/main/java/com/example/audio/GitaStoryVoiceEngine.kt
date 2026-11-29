@@ -7,6 +7,7 @@ import android.util.Log
 import com.example.data.GitaVoicePersona
 import com.example.data.NarrationStage
 import com.example.data.ShlokaContent
+import com.example.data.local.GitaCacheRepository
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.InlineDataPart
@@ -22,15 +23,19 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Free, gentle, expressive female storytelling voice engine powered by Firebase AI Logic
- * Gemini TTS (`gemini-3.1-flash-tts-preview`) with local WAV caching for instant replay.
- * Completely avoids robotic native Android TTS.
+ * Gentle, expressive female storytelling voice engine powered by Firebase AI Logic TTS
+ * (`gemini-3.1-flash-tts-preview`) backed by Room audio metadata caching and persistent
+ * local WAV storage for instant offline/slow-network playback.
  */
-class GitaStoryVoiceEngine(private val context: Context) {
+class GitaStoryVoiceEngine(
+    private val context: Context,
+    private val cacheRepository: GitaCacheRepository
+) {
 
     companion object {
         private const val TAG = "GitaStoryVoiceEngine"
@@ -38,11 +43,30 @@ class GitaStoryVoiceEngine(private val context: Context) {
         private const val DEFAULT_PCM_SAMPLE_RATE = 24000
     }
 
-    private val cacheDir: File by lazy {
-        File(context.cacheDir, "gita_voice_cache").apply { mkdirs() }
+    private data class WavHeaderInfo(
+        val sampleRateHz: Int,
+        val durationMs: Int
+    )
+
+    // Persistent directory inside filesDir prevents OS cache eviction of downloaded shloka audio
+    private val persistentAudioDir: File by lazy {
+        File(context.filesDir, "gita_voice_cache").apply { mkdirs() }
+    }
+
+    // Legacy directory checked for seamless backwards compatibility with previously cached clips
+    private val legacyAudioDir: File by lazy {
+        File(context.cacheDir, "gita_voice_cache")
     }
 
     private var mediaPlayer: MediaPlayer? = null
+
+    private fun stageCacheKey(shlokaId: String, stage: NarrationStage, persona: GitaVoicePersona): String =
+        "${shlokaId}_${stage.name}_${persona.apiVoiceName}"
+
+    private fun qaCacheKey(rawKey: String, persona: GitaVoicePersona): String {
+        val safeKey = rawKey.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+        return "qa_${safeKey}_${persona.apiVoiceName}"
+    }
 
     @OptIn(PublicPreviewAPI::class)
     private fun createTtsModel(voicePersona: GitaVoicePersona) =
@@ -57,25 +81,82 @@ class GitaStoryVoiceEngine(private val context: Context) {
         )
 
     /**
-     * Synthesizes (or retrieves from local cache) a gentle expressive female audio clip
-     * for the requested narration stage of a Bhagavad Gita shloka.
+     * Returns the cached audio duration in milliseconds from Room metadata if available locally.
+     */
+    suspend fun getCachedStageDurationMs(
+        shlokaId: String,
+        stage: NarrationStage,
+        persona: GitaVoicePersona
+    ): Int? {
+        val key = stageCacheKey(shlokaId, stage, persona)
+        return cacheRepository.getValidAudioMetadata(key)?.durationMs?.takeIf { it > 0 }
+    }
+
+    /**
+     * Retrieves a cached audio clip instantaneously via Room metadata lookup, or synthesizes
+     * and persists it atomically along with exact WAV metadata into Room.
      */
     suspend fun prepareStageAudio(
         shloka: ShlokaContent,
         stage: NarrationStage,
         persona: GitaVoicePersona
     ): Result<File> = withContext(Dispatchers.IO) {
-        val cacheFile = File(cacheDir, "${shloka.id}_${stage.name}_${persona.apiVoiceName}.wav")
-        if (cacheFile.exists() && cacheFile.length() > 128L) {
-            return@withContext Result.success(cacheFile)
+        val key = stageCacheKey(shloka.id, stage, persona)
+
+        // Fast path 1: Room metadata hit with validated backing WAV file
+        cacheRepository.getValidAudioMetadata(key)?.let { metadata ->
+            return@withContext Result.success(File(metadata.filePath))
         }
 
+        // Fast path 2: Existing WAV file on disk (persistent or legacy cacheDir) -> index into Room
+        val targetFile = File(persistentAudioDir, "$key.wav")
+        val existingOnDisk = when {
+            targetFile.exists() && targetFile.length() > 128L -> targetFile
+            else -> {
+                val legacyFile = File(legacyAudioDir, "$key.wav")
+                if (legacyFile.exists() && legacyFile.length() > 128L) {
+                    runCatching {
+                        legacyFile.copyTo(targetFile, overwrite = true)
+                        legacyFile.delete()
+                        targetFile
+                    }.getOrElse { legacyFile }
+                } else {
+                    null
+                }
+            }
+        }
+        if (existingOnDisk != null) {
+            val info = readWavHeaderInfo(existingOnDisk)
+            cacheRepository.recordCachedAudio(
+                cacheKey = key,
+                shlokaId = shloka.id,
+                chapter = shloka.chapter,
+                verse = shloka.verse,
+                stage = stage,
+                persona = persona,
+                file = existingOnDisk,
+                durationMs = info.durationMs,
+                sampleRateHz = info.sampleRateHz
+            )
+            return@withContext Result.success(existingOnDisk)
+        }
+
+        // Slow path: Synthesize via TTS, write atomically, and record metadata in Room
         val prompt = buildStageDirectorPrompt(shloka, stage)
-        synthesizeToCacheFile(prompt, persona, cacheFile)
+        synthesizeAndIndexAudio(
+            prompt = prompt,
+            cacheKey = key,
+            shlokaId = shloka.id,
+            chapter = shloka.chapter,
+            verse = shloka.verse,
+            stage = stage,
+            persona = persona,
+            targetFile = targetFile
+        )
     }
 
     /**
-     * Synthesizes a gentle female narration clip for an Ask Gita Marathi answer.
+     * Synthesizes (or retrieves via Room cache) a gentle female narration clip for an Ask Gita answer.
      */
     suspend fun prepareCustomMarathiNarration(
         cacheKey: String,
@@ -83,10 +164,36 @@ class GitaStoryVoiceEngine(private val context: Context) {
         marathiText: String,
         persona: GitaVoicePersona
     ): Result<File> = withContext(Dispatchers.IO) {
-        val safeKey = cacheKey.replace(Regex("[^a-zA-Z0-9_-]"), "_")
-        val cacheFile = File(cacheDir, "qa_${safeKey}_${persona.apiVoiceName}.wav")
-        if (cacheFile.exists() && cacheFile.length() > 128L) {
-            return@withContext Result.success(cacheFile)
+        val fullKey = qaCacheKey(cacheKey, persona)
+
+        // Fast path 1: Room metadata cache hit
+        cacheRepository.getValidAudioMetadata(fullKey)?.let { metadata ->
+            return@withContext Result.success(File(metadata.filePath))
+        }
+
+        // Fast path 2: Disk hit -> index into Room
+        val targetFile = File(persistentAudioDir, "$fullKey.wav")
+        val existingOnDisk = when {
+            targetFile.exists() && targetFile.length() > 128L -> targetFile
+            else -> {
+                val legacyFile = File(legacyAudioDir, "$fullKey.wav")
+                if (legacyFile.exists() && legacyFile.length() > 128L) legacyFile else null
+            }
+        }
+        if (existingOnDisk != null) {
+            val info = readWavHeaderInfo(existingOnDisk)
+            cacheRepository.recordCachedAudio(
+                cacheKey = fullKey,
+                shlokaId = fullKey,
+                chapter = 0,
+                verse = 0,
+                stage = NarrationStage.MARATHI_MEANING,
+                persona = persona,
+                file = existingOnDisk,
+                durationMs = info.durationMs,
+                sampleRateHz = info.sampleRateHz
+            )
+            return@withContext Result.success(existingOnDisk)
         }
 
         val prompt = buildString {
@@ -98,11 +205,25 @@ class GitaStoryVoiceEngine(private val context: Context) {
             appendLine()
             appendLine(marathiText)
         }
-        synthesizeToCacheFile(prompt, persona, cacheFile)
+        synthesizeAndIndexAudio(
+            prompt = prompt,
+            cacheKey = fullKey,
+            shlokaId = fullKey,
+            chapter = 0,
+            verse = 0,
+            stage = NarrationStage.MARATHI_MEANING,
+            persona = persona,
+            targetFile = targetFile
+        )
     }
 
-    private suspend fun synthesizeToCacheFile(
+    private suspend fun synthesizeAndIndexAudio(
         prompt: String,
+        cacheKey: String,
+        shlokaId: String,
+        chapter: Int,
+        verse: Int,
+        stage: NarrationStage,
         persona: GitaVoicePersona,
         targetFile: File
     ): Result<File> {
@@ -134,15 +255,35 @@ class GitaStoryVoiceEngine(private val context: Context) {
                 wrapPcm16MonoAsWav(rawBytes, sampleRate)
             }
 
-            targetFile.writeBytes(wavBytes)
+            // Atomic write avoids partial/corrupt audio files on slow or interrupted sessions
+            val tempFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
+            tempFile.writeBytes(wavBytes)
+            if (targetFile.exists()) targetFile.delete()
+            if (!tempFile.renameTo(targetFile)) {
+                targetFile.writeBytes(wavBytes)
+                tempFile.delete()
+            }
+
+            val info = readWavHeaderInfo(targetFile)
+            cacheRepository.recordCachedAudio(
+                cacheKey = cacheKey,
+                shlokaId = shlokaId,
+                chapter = chapter,
+                verse = verse,
+                stage = stage,
+                persona = persona,
+                file = targetFile,
+                durationMs = info.durationMs,
+                sampleRateHz = info.sampleRateHz
+            )
             Result.success(targetFile)
         } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Gemini TTS timed out", e)
+            Log.e(TAG, "TTS synthesis timed out", e)
             Result.failure(Exception("आवाज तयार होण्यास जास्त वेळ लागला. कृपया पुन्हा प्रयत्न करा."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Gemini TTS synthesis failed", e)
+            Log.e(TAG, "TTS synthesis failed", e)
             Result.failure(
                 Exception(e.localizedMessage ?: "मृदू आवाज तयार करताना त्रुटी आली.")
             )
@@ -319,6 +460,28 @@ class GitaStoryVoiceEngine(private val context: Context) {
             }
 
             NarrationStage.IDLE -> shloka.sanskritDevanagari
+        }
+    }
+
+    private fun readWavHeaderInfo(file: File): WavHeaderInfo {
+        return try {
+            val fileLength = file.length()
+            if (fileLength <= 44L) return WavHeaderInfo(DEFAULT_PCM_SAMPLE_RATE, 0)
+            val header = ByteArray(44)
+            RandomAccessFile(file, "r").use { raf ->
+                raf.readFully(header)
+            }
+            if (!hasWavHeader(header)) {
+                return WavHeaderInfo(DEFAULT_PCM_SAMPLE_RATE, 0)
+            }
+            val buf = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
+            val sampleRate = buf.getInt(24).takeIf { it > 0 } ?: DEFAULT_PCM_SAMPLE_RATE
+            val byteRate = buf.getInt(28).takeIf { it > 0 } ?: (sampleRate * 2)
+            val dataBytes = (fileLength - 44L).coerceAtLeast(0L)
+            val durationMs = ((dataBytes * 1000L) / byteRate).toInt().coerceAtLeast(0)
+            WavHeaderInfo(sampleRateHz = sampleRate, durationMs = durationMs)
+        } catch (_: Exception) {
+            WavHeaderInfo(DEFAULT_PCM_SAMPLE_RATE, 0)
         }
     }
 

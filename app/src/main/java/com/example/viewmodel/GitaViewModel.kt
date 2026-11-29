@@ -29,6 +29,7 @@ import com.example.data.ShlokaPreview
 import com.example.data.UserAudioPreferences
 import com.example.data.UserBookmark
 import com.example.data.VoicePlaybackStatus
+import com.example.data.local.GitaCacheRepository
 import com.example.notifications.DailySadhanaReminderScheduler
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
@@ -68,6 +69,7 @@ data class GitaUiState(
     val selectedChapterFilter: Int? = null,
     val generatedShlokas: Map<String, ShlokaContent> = emptyMap(),
     val chapterPreviews: Map<Int, Map<Int, ShlokaPreview>> = emptyMap(),
+    val cachedAudioShlokaIds: Set<String> = emptySet(),
     val isLoadingChapterPreviews: Boolean = false,
     val isGeneratingShloka: Boolean = false,
     val loadingShlokaId: String? = null,
@@ -89,6 +91,7 @@ class GitaViewModel(
     private val isAuthenticated: Boolean,
     private val firestoreRepository: GitaFirestoreRepository,
     private val aiRepository: GitaAiRepository,
+    private val cacheRepository: GitaCacheRepository,
     private val shlokaCache: ShlokaLocalCache,
     private val preferencesRepository: PreferencesRepository,
     private val voiceEngine: GitaStoryVoiceEngine,
@@ -273,18 +276,34 @@ class GitaViewModel(
                 )
             }
         }
-        // Hydrate persistent on-device shloka cache & guest Q&A history asynchronously
+        // Seed curated shlokas, migrate any legacy JSON cache into Room, and observe Room reactive Flows
         viewModelScope.launch {
-            val cached = shlokaCache.loadAllCachedShlokas()
-            if (cached.isNotEmpty()) {
-                _uiState.update { state ->
-                    state.copy(generatedShlokas = cached + state.generatedShlokas)
-                }
-            }
+            cacheRepository.warmUpAndMigrateCache(shlokaCache)
             if (!isAuthenticated) {
                 val savedGuestQa = shlokaCache.loadGuestQuestions()
                 if (savedGuestQa.isNotEmpty()) {
                     guestQuestions.value = savedGuestQa
+                }
+            }
+        }
+        viewModelScope.launch {
+            cacheRepository.observeCachedShlokas().collect { cachedMap ->
+                _uiState.update { state ->
+                    state.copy(generatedShlokas = state.generatedShlokas + cachedMap)
+                }
+            }
+        }
+        viewModelScope.launch {
+            cacheRepository.observeAllChapterPreviews().collect { previewMap ->
+                _uiState.update { state ->
+                    state.copy(chapterPreviews = previewMap)
+                }
+            }
+        }
+        viewModelScope.launch {
+            cacheRepository.observeCachedAudioShlokaIds().collect { audioIds ->
+                _uiState.update { state ->
+                    state.copy(cachedAudioShlokaIds = audioIds)
                 }
             }
         }
@@ -314,18 +333,18 @@ class GitaViewModel(
         val clampedMax = targetMaxVerse.coerceAtMost(chapterInfo.totalVerses)
 
         viewModelScope.launch {
-            // Step 1: Load disk-cached previews for this chapter immediately
+            // Step 1: Load Room-cached previews for this chapter immediately
             val existingInState = _uiState.value.chapterPreviews[chapter].orEmpty()
             val mergedLocal = if (existingInState.isEmpty()) {
-                val diskPreviews = shlokaCache.loadChapterPreviews(chapter)
-                if (diskPreviews.isNotEmpty()) {
+                val roomPreviews = cacheRepository.getChapterPreviews(chapter)
+                if (roomPreviews.isNotEmpty()) {
                     _uiState.update { state ->
                         val updatedMap = state.chapterPreviews.toMutableMap()
-                        updatedMap[chapter] = diskPreviews + existingInState
+                        updatedMap[chapter] = roomPreviews + existingInState
                         state.copy(chapterPreviews = updatedMap)
                     }
                 }
-                diskPreviews
+                roomPreviews
             } else {
                 existingInState
             }
@@ -345,7 +364,7 @@ class GitaViewModel(
             try {
                 aiRepository.generateChapterPreviews(chapter, missingVerses).onSuccess { fetched ->
                     if (fetched.isNotEmpty()) {
-                        shlokaCache.saveChapterPreviews(chapter, fetched)
+                        cacheRepository.saveChapterPreviews(chapter, fetched)
                         _uiState.update { state ->
                             val currentChapterMap = state.chapterPreviews[chapter].orEmpty().toMutableMap()
                             fetched.forEach { currentChapterMap[it.verse] = it }
@@ -383,18 +402,18 @@ class GitaViewModel(
                 // Fast path 1: Memory / bundled catalog
                 getShlokaById(targetId)?.let { return@async Result.success(it) }
 
-                // Fast path 2: Persistent disk cache
-                shlokaCache.loadShloka(chapter, verse)?.let { fromDisk ->
+                // Fast path 2: Room SQLite indexed shloka cache
+                cacheRepository.getShloka(chapter, verse)?.let { fromRoom ->
                     _uiState.update { state ->
-                        state.copy(generatedShlokas = state.generatedShlokas + (fromDisk.id to fromDisk))
+                        state.copy(generatedShlokas = state.generatedShlokas + (fromRoom.id to fromRoom))
                     }
-                    return@async Result.success(fromDisk)
+                    return@async Result.success(fromRoom)
                 }
 
-                // Slow path: Generate via Gemini AI and persist immediately to disk cache
+                // Slow path: Generate and persist immediately into Room SQLite cache
                 val result = aiRepository.generateShloka(chapter, verse)
                 result.onSuccess { generated ->
-                    shlokaCache.saveShloka(generated)
+                    cacheRepository.saveShloka(generated)
                     _uiState.update { state ->
                         state.copy(generatedShlokas = state.generatedShlokas + (generated.id to generated))
                     }
@@ -767,6 +786,12 @@ class GitaViewModel(
 
         val persona = preferences.value.voicePersona
         narrationJob = viewModelScope.launch {
+            val cachedDurationMs = voiceEngine.getCachedStageDurationMs(shloka.id, stage, persona) ?: 0
+            val initialCachedProgress = if (cachedDurationMs > 0) {
+                (startPositionMs.toFloat() / cachedDurationMs.toFloat()).coerceIn(0f, 1f)
+            } else {
+                0f
+            }
             _uiState.update {
                 it.copy(
                     voiceState = VoiceUiState(
@@ -774,8 +799,9 @@ class GitaViewModel(
                         activeQaId = null,
                         stage = stage,
                         status = VoicePlaybackStatus.PREPARING,
-                        playbackProgress = 0f,
+                        playbackProgress = initialCachedProgress,
                         positionMs = startPositionMs,
+                        durationMs = cachedDurationMs,
                         errorMessage = null
                     )
                 )
@@ -1410,6 +1436,7 @@ class GitaViewModel(
     fun clearLocalAppData() {
         stopVoiceNarration()
         viewModelScope.launch {
+            cacheRepository.clearAllCaches()
             shlokaCache.clearAllCache()
             guestQuestions.value = emptyList()
             guestBookmarks.value = emptyList()
@@ -1422,6 +1449,7 @@ class GitaViewModel(
                 it.copy(
                     generatedShlokas = emptyMap(),
                     chapterPreviews = emptyMap(),
+                    cachedAudioShlokaIds = emptySet(),
                     snackbarMessage = "स्थानिक कॅश व तात्पुरता डेटा स्वच्छ केला गेला आहे."
                 )
             }
@@ -1656,14 +1684,16 @@ class GitaViewModel(
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             val appCtx = context.applicationContext
+            val cacheRepo = GitaCacheRepository(appCtx)
             return GitaViewModel(
                 appContext = appCtx,
                 isAuthenticated = isAuthenticated,
                 firestoreRepository = GitaFirestoreRepository(appCtx),
                 aiRepository = GitaAiRepository(),
+                cacheRepository = cacheRepo,
                 shlokaCache = ShlokaLocalCache(appCtx),
                 preferencesRepository = PreferencesRepository(appCtx),
-                voiceEngine = GitaStoryVoiceEngine(appCtx),
+                voiceEngine = GitaStoryVoiceEngine(appCtx, cacheRepo),
                 ambientEngine = ambientEngine,
                 adMobManager = adMobManager
             ) as T
