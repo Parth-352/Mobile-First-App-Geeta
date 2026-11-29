@@ -1,0 +1,220 @@
+{
+  "entities": {
+    "UserBookmark": {
+      "title": "UserBookmark",
+      "description": "A Bhagavad Gita shloka bookmarked or completed by an authenticated user with optional reflection notes.",
+      "type": "object",
+      "properties": {
+        "chapter": {
+          "type": "integer",
+          "description": "Chapter number (1 to 18)."
+        },
+        "verse": {
+          "type": "integer",
+          "description": "Verse number (1 to 78)."
+        },
+        "sanskritPreview": {
+          "type": "string",
+          "description": "Short Devanagari Sanskrit preview of the shloka."
+        },
+        "marathiSummary": {
+          "type": "string",
+          "description": "Concise Marathi meaning summary."
+        },
+        "completed": {
+          "type": "boolean",
+          "description": "Whether the user finished listening to the shloka and Seekh."
+        },
+        "personalNote": {
+          "type": "string",
+          "description": "Optional user reflection note in Marathi or English."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "chapter",
+        "verse",
+        "sanskritPreview",
+        "marathiSummary",
+        "completed",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "GitaQuestionRecord": {
+      "title": "GitaQuestionRecord",
+      "description": "A user question answered with a Bhagavad Gita shloka, Marathi guidance, Seekh summary, and practical steps.",
+      "type": "object",
+      "properties": {
+        "questionText": {
+          "type": "string",
+          "description": "Question submitted by the user."
+        },
+        "shlokaRef": {
+          "type": "string",
+          "description": "Referenced Gita chapter and verse label."
+        },
+        "sanskritVerse": {
+          "type": "string",
+          "description": "Devanagari Sanskrit verse text."
+        },
+        "marathiAnswer": {
+          "type": "string",
+          "description": "Detailed Marathi explanation and spiritual guidance."
+        },
+        "seekhSummary": {
+          "type": "string",
+          "description": "Short Seekh moral lesson in Marathi."
+        },
+        "actionSteps": {
+          "type": "array",
+          "description": "Up to 5 actionable real-life steps in Marathi."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "questionText",
+        "shlokaRef",
+        "sanskritVerse",
+        "marathiAnswer",
+        "seekhSummary",
+        "actionSteps",
+        "createdAt"
+      ]
+    },
+    "PartnerRequest": {
+      "title": "PartnerRequest",
+      "description": "A spiritually aligned sponsorship or promotional request submitted through the Partner Portal.",
+      "type": "object",
+      "properties": {
+        "submitterUid": {
+          "type": "string",
+          "description": "Authenticated UID of the submitting partner."
+        },
+        "organizationName": {
+          "type": "string",
+          "description": "Public name of the partner organization, bookshop, trust, or event."
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "GRANTH_BOOKS",
+            "YOGA_MEDITATION",
+            "SATSANG_EVENTS",
+            "COMMUNITY_SEVA",
+            "AYURVEDA_WELLNESS"
+          ],
+          "description": "Spiritually aligned partner category."
+        },
+        "headlineMarathi": {
+          "type": "string",
+          "description": "Short headline for the sponsored card."
+        },
+        "descriptionMarathi": {
+          "type": "string",
+          "description": "Detailed respectful description of the offering or event."
+        },
+        "placementType": {
+          "type": "string",
+          "enum": [
+            "COMMUNITY_FEED",
+            "CHAPTER_PATRON",
+            "SPONSORED_QUESTION"
+          ],
+          "description": "Requested non-intrusive placement slot."
+        },
+        "destinationUrl": {
+          "type": "string",
+          "description": "Optional public HTTPS URL for the partner website or event page."
+        },
+        "aiAlignmentScore": {
+          "type": "integer",
+          "description": "Gemini spiritual tone alignment score from 0 to 100."
+        },
+        "aiReviewSummary": {
+          "type": "string",
+          "description": "Short automated alignment note produced during pre-screening."
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "PENDING_REVIEW",
+            "APPROVED",
+            "REJECTED"
+          ],
+          "description": "Moderation lifecycle status."
+        },
+        "reviewerNote": {
+          "type": "string",
+          "description": "Optional note left by the app owner during moderation."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "submitterUid",
+        "organizationName",
+        "category",
+        "headlineMarathi",
+        "descriptionMarathi",
+        "placementType",
+        "aiAlignmentScore",
+        "aiReviewSummary",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Server-managed admin registry document keyed by admin UID.",
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": ["ADMIN"]
+        }
+      },
+      "required": ["role"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/bookmarks/{bookmarkId}": {
+      "schema": { "$ref": "#/entities/UserBookmark" },
+      "description": "Per-user bookmarked and completed Bhagavad Gita shlokas."
+    },
+    "/users/{userId}/questions/{questionId}": {
+      "schema": { "$ref": "#/entities/GitaQuestionRecord" },
+      "description": "Per-user saved Ask Gita Marathi Q&A responses."
+    },
+    "/partner_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/PartnerRequest" },
+      "description": "Partner Portal sponsorship requests and approved community seva cards."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Server-managed registry of administrator UIDs."
+    }
+  }
+}

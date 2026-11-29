@@ -1,0 +1,203 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Core Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Bootstrapped owner admin (verified email required) — safe for list queries without DB lookup
+    function isBootstrapAdmin() {
+      return isSignedIn() &&
+        ('email' in request.auth.token) &&
+        ('email_verified' in request.auth.token) &&
+        request.auth.token.email == 'spideylame@gmail.com' &&
+        request.auth.token.email_verified == true;
+    }
+
+    // Full admin check for single-document get/update/delete operations
+    function isAdmin() {
+      return isBootstrapAdmin() ||
+        (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    // --- Validation Blueprints ---
+    function isValidBookmark(data) {
+      return data.chapter is int && data.chapter >= 1 && data.chapter <= 18 &&
+        data.verse is int && data.verse >= 1 && data.verse <= 78 &&
+        data.sanskritPreview is string && data.sanskritPreview.size() >= 1 && data.sanskritPreview.size() <= 300 &&
+        data.marathiSummary is string && data.marathiSummary.size() >= 1 && data.marathiSummary.size() <= 400 &&
+        data.completed is bool &&
+        (!('personalNote' in data) || (data.personalNote is string && data.personalNote.size() <= 500));
+    }
+
+    function isValidQuestion(data) {
+      return data.questionText is string && data.questionText.size() >= 3 && data.questionText.size() <= 500 &&
+        data.shlokaRef is string && data.shlokaRef.size() >= 1 && data.shlokaRef.size() <= 100 &&
+        data.sanskritVerse is string && data.sanskritVerse.size() >= 1 && data.sanskritVerse.size() <= 600 &&
+        data.marathiAnswer is string && data.marathiAnswer.size() >= 1 && data.marathiAnswer.size() <= 2000 &&
+        data.seekhSummary is string && data.seekhSummary.size() >= 1 && data.seekhSummary.size() <= 1000 &&
+        data.actionSteps is list && data.actionSteps.size() <= 5 &&
+        (data.actionSteps.size() == 0 || (data.actionSteps[0] is string && data.actionSteps[0].size() <= 300));
+    }
+
+    function isValidPartnerCategory(cat) {
+      return cat in ['GRANTH_BOOKS', 'YOGA_MEDITATION', 'SATSANG_EVENTS', 'COMMUNITY_SEVA', 'AYURVEDA_WELLNESS'];
+    }
+
+    function isValidPlacementType(placement) {
+      return placement in ['COMMUNITY_FEED', 'CHAPTER_PATRON', 'SPONSORED_QUESTION'];
+    }
+
+    function isValidPartnerStatus(status) {
+      return status in ['PENDING_REVIEW', 'APPROVED', 'REJECTED'];
+    }
+
+    function isValidPartnerRequest(data) {
+      return data.submitterUid is string && data.submitterUid.size() >= 1 && data.submitterUid.size() <= 128 &&
+        data.organizationName is string && data.organizationName.size() >= 2 && data.organizationName.size() <= 100 &&
+        data.category is string && isValidPartnerCategory(data.category) &&
+        data.headlineMarathi is string && data.headlineMarathi.size() >= 5 && data.headlineMarathi.size() <= 140 &&
+        data.descriptionMarathi is string && data.descriptionMarathi.size() >= 10 && data.descriptionMarathi.size() <= 600 &&
+        data.placementType is string && isValidPlacementType(data.placementType) &&
+        (!('destinationUrl' in data) || (
+          data.destinationUrl is string &&
+          data.destinationUrl.size() <= 250 &&
+          (data.destinationUrl == '' || data.destinationUrl.matches('^https://.*$'))
+        )) &&
+        data.aiAlignmentScore is int && data.aiAlignmentScore >= 0 && data.aiAlignmentScore <= 100 &&
+        data.aiReviewSummary is string && data.aiReviewSummary.size() >= 1 && data.aiReviewSummary.size() <= 400 &&
+        data.status is string && isValidPartnerStatus(data.status) &&
+        (!('reviewerNote' in data) || (data.reviewerNote is string && data.reviewerNote.size() <= 300));
+    }
+
+    // --- User-Scoped Subcollections ---
+    match /users/{userId}/bookmarks/{bookmarkId} {
+      allow get: if isOwner(userId) && isValidId(bookmarkId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+        isValidId(bookmarkId) &&
+        incoming().keys().hasAll(['chapter', 'verse', 'sanskritPreview', 'marathiSummary', 'completed', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['chapter', 'verse', 'sanskritPreview', 'marathiSummary', 'completed', 'personalNote', 'createdAt', 'updatedAt']) &&
+        isValidBookmark(incoming()) &&
+        incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
+
+      allow update: if isSignedIn() &&
+        isValidBookmark(incoming()) &&
+        isOwner(userId) &&
+        isValidId(bookmarkId) &&
+        incoming().chapter == existing().chapter &&
+        incoming().verse == existing().verse &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['completed', 'personalNote', 'updatedAt']);
+
+      allow delete: if isOwner(userId) && isValidId(bookmarkId);
+    }
+
+    match /users/{userId}/questions/{questionId} {
+      allow get: if isOwner(userId) && isValidId(questionId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+        isValidId(questionId) &&
+        incoming().keys().hasAll(['questionText', 'shlokaRef', 'sanskritVerse', 'marathiAnswer', 'seekhSummary', 'actionSteps', 'createdAt']) &&
+        incoming().keys().hasOnly(['questionText', 'shlokaRef', 'sanskritVerse', 'marathiAnswer', 'seekhSummary', 'actionSteps', 'createdAt']) &&
+        isValidQuestion(incoming()) &&
+        incoming().createdAt is timestamp && incoming().createdAt <= request.time;
+
+      allow update: if false;
+
+      allow delete: if isOwner(userId) && isValidId(questionId);
+    }
+
+    // --- Partner Portal Requests & Approved Community Seva Cards ---
+    match /partner_requests/{requestId} {
+      allow get: if isSignedIn() && isValidId(requestId) && (
+        existing().submitterUid == request.auth.uid ||
+        existing().status == 'APPROVED' ||
+        isAdmin()
+      );
+
+      allow list: if isSignedIn() && (
+        existing().submitterUid == request.auth.uid ||
+        existing().status == 'APPROVED' ||
+        isBootstrapAdmin()
+      );
+
+      // Partners may only submit new requests with status PENDING_REVIEW (never self-approve)
+      allow create: if isSignedIn() &&
+        isValidId(requestId) &&
+        incoming().submitterUid == request.auth.uid &&
+        incoming().status == 'PENDING_REVIEW' &&
+        incoming().keys().hasAll([
+          'submitterUid', 'organizationName', 'category', 'headlineMarathi',
+          'descriptionMarathi', 'placementType', 'aiAlignmentScore',
+          'aiReviewSummary', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'submitterUid', 'organizationName', 'category', 'headlineMarathi',
+          'descriptionMarathi', 'placementType', 'destinationUrl',
+          'aiAlignmentScore', 'aiReviewSummary', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidPartnerRequest(incoming()) &&
+        incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
+
+      // Action-based update: Admin moderation OR Partner editing their still-pending draft
+      allow update: if isSignedIn() &&
+        isValidId(requestId) &&
+        isValidPartnerRequest(incoming()) &&
+        incoming().submitterUid == existing().submitterUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time && (
+          // Action 1: Admin approves or rejects
+          (isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewerNote', 'updatedAt'])) ||
+          // Action 2: Submitter revises while still PENDING_REVIEW (terminal states locked)
+          (existing().submitterUid == request.auth.uid &&
+            existing().status == 'PENDING_REVIEW' &&
+            incoming().status == 'PENDING_REVIEW' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'organizationName', 'category', 'headlineMarathi', 'descriptionMarathi',
+              'placementType', 'destinationUrl', 'aiAlignmentScore', 'aiReviewSummary', 'updatedAt'
+            ]))
+        );
+
+      allow delete: if isSignedIn() && isValidId(requestId) && (
+        existing().submitterUid == request.auth.uid || isAdmin()
+      );
+    }
+
+    // --- Admin Registry (Read own status only; managed server-side) ---
+    match /admins/{adminUid} {
+      allow get: if isOwner(adminUid) && isValidId(adminUid);
+      allow list, write: if false;
+    }
+  }
+}
