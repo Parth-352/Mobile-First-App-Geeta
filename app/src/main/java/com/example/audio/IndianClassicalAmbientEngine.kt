@@ -155,11 +155,24 @@ class IndianClassicalAmbientEngine {
         renderJob = scope.launch {
             var audioTrack: AudioTrack? = null
             try {
-                val minBuf = AudioTrack.getMinBufferSize(
-                    SAMPLE_RATE,
+                var activeSampleRate = SAMPLE_RATE
+                var minBuf = AudioTrack.getMinBufferSize(
+                    activeSampleRate,
                     AudioFormat.CHANNEL_OUT_STEREO,
                     AudioFormat.ENCODING_PCM_16BIT
                 )
+                if (minBuf <= 0) {
+                    activeSampleRate = 44100
+                    minBuf = AudioTrack.getMinBufferSize(
+                        activeSampleRate,
+                        AudioFormat.CHANNEL_OUT_STEREO,
+                        AudioFormat.ENCODING_PCM_16BIT
+                    )
+                }
+                if (minBuf <= 0) {
+                    Log.w(TAG, "AudioTrack unsupported on this device (minBuf=$minBuf)")
+                    return@launch
+                }
                 val bufferBytes = maxOf(minBuf * 2, CHUNK_FRAMES * 4 * 4)
 
                 audioTrack = AudioTrack.Builder()
@@ -172,7 +185,7 @@ class IndianClassicalAmbientEngine {
                     .setAudioFormat(
                         AudioFormat.Builder()
                             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(SAMPLE_RATE)
+                            .setSampleRate(activeSampleRate)
                             .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                             .build()
                     )
@@ -183,12 +196,12 @@ class IndianClassicalAmbientEngine {
                 audioTrack.play()
 
                 val pcm = ShortArray(CHUNK_FRAMES * 2)
-                val dt = 1.0 / SAMPLE_RATE
+                val dt = 1.0 / activeSampleRate
                 val random = Random(System.currentTimeMillis())
 
                 // Warm dual-tap stereo temple reverb buffers (0.29s and 0.44s)
-                val delayLenA = (SAMPLE_RATE * 0.29).toInt()
-                val delayLenB = (SAMPLE_RATE * 0.44).toInt()
+                val delayLenA = (activeSampleRate * 0.29).toInt()
+                val delayLenB = (activeSampleRate * 0.44).toInt()
                 val delayAL = DoubleArray(delayLenA)
                 val delayAR = DoubleArray(delayLenA)
                 val delayBL = DoubleArray(delayLenB)
@@ -476,7 +489,9 @@ class IndianClassicalAmbientEngine {
 
                     audioTrack.write(pcm, 0, pcm.size)
                 }
-            } catch (e: Exception) {
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
                 Log.w(TAG, "Ambient audio render loop stopped: ${e.message}")
             } finally {
                 try {
@@ -484,7 +499,7 @@ class IndianClassicalAmbientEngine {
                     audioTrack?.flush()
                     audioTrack?.stop()
                     audioTrack?.release()
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                 }
             }
         }

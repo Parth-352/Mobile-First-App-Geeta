@@ -278,34 +278,46 @@ class GitaViewModel(
         }
         // Seed curated shlokas, migrate any legacy JSON cache into Room, and observe Room reactive Flows
         viewModelScope.launch {
-            cacheRepository.warmUpAndMigrateCache(shlokaCache)
-            if (!isAuthenticated) {
-                val savedGuestQa = shlokaCache.loadGuestQuestions()
-                if (savedGuestQa.isNotEmpty()) {
-                    guestQuestions.value = savedGuestQa
+            try {
+                cacheRepository.warmUpAndMigrateCache(shlokaCache)
+                if (!isAuthenticated) {
+                    val savedGuestQa = shlokaCache.loadGuestQuestions()
+                    if (savedGuestQa.isNotEmpty()) {
+                        guestQuestions.value = savedGuestQa
+                    }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.w(TAG, "Initial cache warm-up skipped: ${e.message}")
             }
         }
         viewModelScope.launch {
-            cacheRepository.observeCachedShlokas().collect { cachedMap ->
-                _uiState.update { state ->
-                    state.copy(generatedShlokas = state.generatedShlokas + cachedMap)
+            cacheRepository.observeCachedShlokas()
+                .catch { e -> Log.w(TAG, "Shloka cache observation error: ${e.message}") }
+                .collect { cachedMap ->
+                    _uiState.update { state ->
+                        state.copy(generatedShlokas = state.generatedShlokas + cachedMap)
+                    }
                 }
-            }
         }
         viewModelScope.launch {
-            cacheRepository.observeAllChapterPreviews().collect { previewMap ->
-                _uiState.update { state ->
-                    state.copy(chapterPreviews = previewMap)
+            cacheRepository.observeAllChapterPreviews()
+                .catch { e -> Log.w(TAG, "Chapter preview cache observation error: ${e.message}") }
+                .collect { previewMap ->
+                    _uiState.update { state ->
+                        state.copy(chapterPreviews = previewMap)
+                    }
                 }
-            }
         }
         viewModelScope.launch {
-            cacheRepository.observeCachedAudioShlokaIds().collect { audioIds ->
-                _uiState.update { state ->
-                    state.copy(cachedAudioShlokaIds = audioIds)
+            cacheRepository.observeCachedAudioShlokaIds()
+                .catch { e -> Log.w(TAG, "Audio metadata cache observation error: ${e.message}") }
+                .collect { audioIds ->
+                    _uiState.update { state ->
+                        state.copy(cachedAudioShlokaIds = audioIds)
+                    }
                 }
-            }
         }
     }
 

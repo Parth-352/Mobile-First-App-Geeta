@@ -143,11 +143,11 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         pendingDeepLinkShlokaId = intent?.getStringExtra(DailySadhanaReminderScheduler.EXTRA_OPEN_DAILY_SHLOKA)
-        DailySadhanaReminderScheduler.ensureChannelCreated(this)
+        runCatching { DailySadhanaReminderScheduler.ensureChannelCreated(this) }
 
         ambientEngine = IndianClassicalAmbientEngine()
         adMobManager = AdMobManager(applicationContext)
-        adMobManager.initializeWithConsent(this)
+        runCatching { adMobManager.initializeWithConsent(this) }
 
         setContent {
             GitaBodhRoot(
@@ -197,18 +197,23 @@ private fun GitaBodhRoot(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
+    val firebaseAuth = remember { runCatching { Firebase.auth }.getOrNull() }
+    var currentUser by remember { mutableStateOf(firebaseAuth?.currentUser) }
     var showAuthScreen by rememberSaveable { mutableStateOf(false) }
 
-    DisposableEffect(Unit) {
-        val listener = FirebaseAuth.AuthStateListener { auth ->
-            currentUser = auth.currentUser
-            if (auth.currentUser != null) {
-                showAuthScreen = false
+    DisposableEffect(firebaseAuth) {
+        if (firebaseAuth == null) {
+            onDispose {}
+        } else {
+            val listener = FirebaseAuth.AuthStateListener { auth ->
+                currentUser = auth.currentUser
+                if (auth.currentUser != null) {
+                    showAuthScreen = false
+                }
             }
+            firebaseAuth.addAuthStateListener(listener)
+            onDispose { firebaseAuth.removeAuthStateListener(listener) }
         }
-        Firebase.auth.addAuthStateListener(listener)
-        onDispose { Firebase.auth.removeAuthStateListener(listener) }
     }
 
     if (showAuthScreen && currentUser == null) {
@@ -216,7 +221,7 @@ private fun GitaBodhRoot(
             Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                 AuthScreen(
                     onAuthSuccess = {
-                        currentUser = Firebase.auth.currentUser
+                        currentUser = firebaseAuth?.currentUser
                         showAuthScreen = false
                     },
                     onDismiss = { showAuthScreen = false }
@@ -263,7 +268,7 @@ private fun GitaBodhApp(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val credentialManager = remember(context) { runCatching { CredentialManager.create(context) }.getOrNull() }
 
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
@@ -666,10 +671,14 @@ private fun GitaBodhApp(
                 onSignOut = {
                     showSoundSettings = false
                     viewModel.stopVoiceNarration()
-                    performGoogleSignOut(
-                        credentialManager = credentialManager,
-                        scope = scope
-                    )
+                    if (credentialManager != null) {
+                        performGoogleSignOut(
+                            credentialManager = credentialManager,
+                            scope = scope
+                        )
+                    } else {
+                        runCatching { Firebase.auth.signOut() }
+                    }
                 },
                 onDismiss = { showSoundSettings = false }
             )

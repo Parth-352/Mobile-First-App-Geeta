@@ -65,57 +65,72 @@ class InterstitialAdHelper(
         }
 
         mainHandler.post {
-            val request = AdRequest.Builder().build()
-            InterstitialAd.load(
-                appContext,
-                adUnitId,
-                request,
-                object : InterstitialAdLoadCallback() {
-                    override fun onAdLoaded(ad: InterstitialAd) {
-                        interstitialAd = ad
-                        isLoading.set(false)
-                        _isReady.value = true
-                        Log.d(TAG, "Interstitial ad loaded and ready (testIds=${AdConfig.IS_USING_TEST_IDS}).")
+            try {
+                val request = AdRequest.Builder().build()
+                InterstitialAd.load(
+                    appContext,
+                    adUnitId,
+                    request,
+                    object : InterstitialAdLoadCallback() {
+                        override fun onAdLoaded(ad: InterstitialAd) {
+                            interstitialAd = ad
+                            isLoading.set(false)
+                            _isReady.value = true
+                            Log.d(TAG, "Interstitial ad loaded and ready (testIds=${AdConfig.IS_USING_TEST_IDS}).")
 
-                        val pending = pendingShowRequest
-                        if (pending != null) {
-                            pendingShowRequest = null
-                            pending.timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-                            val activity = pending.activityRef.get()
-                            if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
-                                presentLoadedAd(
-                                    ad = ad,
-                                    activity = activity,
-                                    onAdShowing = pending.onAdShowing,
-                                    onFinished = { shown ->
-                                        if (pending.completed.compareAndSet(false, true)) {
-                                            pending.onAdCompleted(shown)
+                            val pending = pendingShowRequest
+                            if (pending != null) {
+                                pendingShowRequest = null
+                                pending.timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                                val activity = pending.activityRef.get()
+                                if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
+                                    presentLoadedAd(
+                                        ad = ad,
+                                        activity = activity,
+                                        onAdShowing = pending.onAdShowing,
+                                        onFinished = { shown ->
+                                            if (pending.completed.compareAndSet(false, true)) {
+                                                pending.onAdCompleted(shown)
+                                            }
                                         }
-                                    }
-                                )
-                            } else if (pending.completed.compareAndSet(false, true)) {
-                                pending.onAdCompleted(false)
+                                    )
+                                } else if (pending.completed.compareAndSet(false, true)) {
+                                    pending.onAdCompleted(false)
+                                }
+                            }
+                        }
+
+                        override fun onAdFailedToLoad(error: LoadAdError) {
+                            interstitialAd = null
+                            isLoading.set(false)
+                            _isReady.value = false
+                            Log.w(TAG, "Interstitial ad failed to load (${error.code}): ${error.message}")
+
+                            val pending = pendingShowRequest
+                            if (pending != null) {
+                                pendingShowRequest = null
+                                pending.timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                                if (pending.completed.compareAndSet(false, true)) {
+                                    pending.onAdCompleted(false)
+                                }
                             }
                         }
                     }
-
-                    override fun onAdFailedToLoad(error: LoadAdError) {
-                        interstitialAd = null
-                        isLoading.set(false)
-                        _isReady.value = false
-                        Log.w(TAG, "Interstitial ad failed to load (${error.code}): ${error.message}")
-
-                        val pending = pendingShowRequest
-                        if (pending != null) {
-                            pendingShowRequest = null
-                            pending.timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-                            if (pending.completed.compareAndSet(false, true)) {
-                                pending.onAdCompleted(false)
-                            }
-                        }
+                )
+            } catch (e: Throwable) {
+                interstitialAd = null
+                isLoading.set(false)
+                _isReady.value = false
+                Log.w(TAG, "Interstitial ad SDK unavailable: ${e.message}")
+                val pending = pendingShowRequest
+                if (pending != null) {
+                    pendingShowRequest = null
+                    pending.timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                    if (pending.completed.compareAndSet(false, true)) {
+                        pending.onAdCompleted(false)
                     }
                 }
-            )
+            }
         }
     }
 

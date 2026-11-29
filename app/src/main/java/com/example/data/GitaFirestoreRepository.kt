@@ -3,6 +3,7 @@ package com.example.data
 import android.content.Context
 import com.example.R
 import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
@@ -17,27 +18,33 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 
-class GitaFirestoreRepository(private val db: FirebaseFirestore) {
+class GitaFirestoreRepository private constructor(
+    private val dbProvider: () -> FirebaseFirestore
+) {
 
-    constructor(context: Context) : this(
+    constructor(db: FirebaseFirestore) : this({ db })
+
+    constructor(context: Context) : this({
         FirebaseFirestore.getInstance(
             context.applicationContext.getString(R.string.firestore_database_id)
         )
-    )
+    })
 
     companion object {
         const val BOOTSTRAP_ADMIN_EMAIL = "spideylame@gmail.com"
     }
 
-    private val auth = Firebase.auth
+    private val db: FirebaseFirestore by lazy { dbProvider() }
+    private val authOrNull: FirebaseAuth?
+        get() = runCatching { Firebase.auth }.getOrNull()
 
     private fun requireUserId(): String {
-        return auth.currentUser?.uid
+        return authOrNull?.currentUser?.uid
             ?: throw IllegalStateException("कृपया प्रथम Google ने साइन इन करा.")
     }
 
     fun isCurrentUserBootstrapAdmin(): Boolean {
-        val user = auth.currentUser ?: return false
+        val user = authOrNull?.currentUser ?: return false
         return user.email == BOOTSTRAP_ADMIN_EMAIL && user.isEmailVerified
     }
 
@@ -61,7 +68,7 @@ class GitaFirestoreRepository(private val db: FirebaseFirestore) {
                         .firstOrNull()
                     if (firestoreError == null && error is CancellationException) throw error
                     val ex = firestoreError ?: (error as? Exception)
-                    if (ex != null && auth.currentUser?.uid == uid) {
+                    if (ex != null && authOrNull?.currentUser?.uid == uid) {
                         handleFirestoreError(ex, OperationType.LIST, path)
                     }
                     throw error
@@ -75,7 +82,7 @@ class GitaFirestoreRepository(private val db: FirebaseFirestore) {
         personalNote: String?,
         alreadyExists: Boolean
     ): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/bookmarks/${shloka.id}"
+        var docPath = "users/${authOrNull?.currentUser?.uid ?: "unauthenticated"}/bookmarks/${shloka.id}"
         return try {
             val uid = requireUserId()
             val safeId = shloka.id.replace(Regex("[^a-zA-Z0-9_-]"), "_")
@@ -115,7 +122,7 @@ class GitaFirestoreRepository(private val db: FirebaseFirestore) {
     }
 
     suspend fun removeBookmark(shlokaId: String): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/bookmarks/$shlokaId"
+        var docPath = "users/${authOrNull?.currentUser?.uid ?: "unauthenticated"}/bookmarks/$shlokaId"
         return try {
             val uid = requireUserId()
             val safeId = shlokaId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
@@ -151,7 +158,7 @@ class GitaFirestoreRepository(private val db: FirebaseFirestore) {
                         .firstOrNull()
                     if (firestoreError == null && error is CancellationException) throw error
                     val ex = firestoreError ?: (error as? Exception)
-                    if (ex != null && auth.currentUser?.uid == uid) {
+                    if (ex != null && authOrNull?.currentUser?.uid == uid) {
                         handleFirestoreError(ex, OperationType.LIST, path)
                     }
                     throw error
@@ -163,7 +170,7 @@ class GitaFirestoreRepository(private val db: FirebaseFirestore) {
         questionText: String,
         answer: AskGitaAiAnswer
     ): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/questions"
+        var docPath = "users/${authOrNull?.currentUser?.uid ?: "unauthenticated"}/questions"
         return try {
             val uid = requireUserId()
             val cleanQuestion = questionText.trim().take(490)
@@ -191,7 +198,7 @@ class GitaFirestoreRepository(private val db: FirebaseFirestore) {
     }
 
     suspend fun deleteQuestion(questionId: String): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/questions/$questionId"
+        var docPath = "users/${authOrNull?.currentUser?.uid ?: "unauthenticated"}/questions/$questionId"
         return try {
             val uid = requireUserId()
             val docRef = db.collection("users").document(uid).collection("questions").document(questionId)
@@ -211,7 +218,7 @@ class GitaFirestoreRepository(private val db: FirebaseFirestore) {
      * currently signed-in user (Google Play User Data Deletion compliance).
      */
     suspend fun deleteAllUserData(): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}"
+        var docPath = "users/${authOrNull?.currentUser?.uid ?: "unauthenticated"}"
         return try {
             val uid = requireUserId()
             val userDoc = db.collection("users").document(uid)
@@ -252,7 +259,7 @@ class GitaFirestoreRepository(private val db: FirebaseFirestore) {
                         .firstOrNull()
                     if (firestoreError == null && error is CancellationException) throw error
                     val ex = firestoreError ?: (error as? Exception)
-                    if (ex != null && auth.currentUser?.uid == uid) {
+                    if (ex != null && authOrNull?.currentUser?.uid == uid) {
                         handleFirestoreError(ex, OperationType.LIST, path)
                     }
                     throw error
@@ -279,7 +286,7 @@ class GitaFirestoreRepository(private val db: FirebaseFirestore) {
                         .firstOrNull()
                     if (firestoreError == null && error is CancellationException) throw error
                     val ex = firestoreError ?: (error as? Exception)
-                    if (ex != null && auth.currentUser?.uid == uid) {
+                    if (ex != null && authOrNull?.currentUser?.uid == uid) {
                         handleFirestoreError(ex, OperationType.LIST, path)
                     }
                     throw error
@@ -310,7 +317,7 @@ class GitaFirestoreRepository(private val db: FirebaseFirestore) {
                         .firstOrNull()
                     if (firestoreError == null && error is CancellationException) throw error
                     val ex = firestoreError ?: (error as? Exception)
-                    if (ex != null && auth.currentUser?.uid == uid) {
+                    if (ex != null && authOrNull?.currentUser?.uid == uid) {
                         handleFirestoreError(ex, OperationType.LIST, path)
                     }
                     throw error

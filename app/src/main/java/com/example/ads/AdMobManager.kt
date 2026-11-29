@@ -99,7 +99,7 @@ class AdMobManager(private val appContext: Context) {
             if (consentInfo.canRequestAds()) {
                 startMobileAdsSdk()
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.w(TAG, "Consent flow fallback: ${e.message}")
             startMobileAdsSdk()
         }
@@ -113,7 +113,7 @@ class AdMobManager(private val appContext: Context) {
                 preloadInterstitial()
                 preloadRewarded()
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.e(TAG, "Failed to initialize MobileAds", e)
         }
     }
@@ -135,23 +135,28 @@ class AdMobManager(private val appContext: Context) {
     }
 
     fun preloadRewarded() {
-        val request = AdRequest.Builder().build()
-        RewardedAd.load(
-            appContext,
-            AdConfig.REWARDED_AD_UNIT_ID,
-            request,
-            object : RewardedAdLoadCallback() {
-                override fun onAdLoaded(ad: RewardedAd) {
-                    rewardedAd = ad
-                    Log.d(TAG, "Rewarded ad ready.")
-                }
+        try {
+            val request = AdRequest.Builder().build()
+            RewardedAd.load(
+                appContext,
+                AdConfig.REWARDED_AD_UNIT_ID,
+                request,
+                object : RewardedAdLoadCallback() {
+                    override fun onAdLoaded(ad: RewardedAd) {
+                        rewardedAd = ad
+                        Log.d(TAG, "Rewarded ad ready.")
+                    }
 
-                override fun onAdFailedToLoad(error: LoadAdError) {
-                    rewardedAd = null
-                    Log.w(TAG, "Rewarded ad failed to load: ${error.message}")
+                    override fun onAdFailedToLoad(error: LoadAdError) {
+                        rewardedAd = null
+                        Log.w(TAG, "Rewarded ad failed to load: ${error.message}")
+                    }
                 }
-            }
-        )
+            )
+        } catch (e: Throwable) {
+            rewardedAd = null
+            Log.w(TAG, "Unable to preload rewarded ad: ${e.message}")
+        }
     }
 
     fun showRewardedAd(
@@ -185,8 +190,16 @@ class AdMobManager(private val appContext: Context) {
                 onNotReady("जाहिरात दाखवताना अडचण आली. कृपया पुन्हा प्रयत्न करा.")
             }
         }
-        ad.show(activity) {
-            onRewardEarned()
+        try {
+            ad.show(activity) {
+                onRewardEarned()
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "Failed to show rewarded ad: ${e.message}")
+            rewardedAd = null
+            preloadRewarded()
+            onAdDismissed()
+            onNotReady("जाहिरात दाखवताना अडचण आली. कृपया पुन्हा प्रयत्न करा.")
         }
     }
 }
@@ -203,29 +216,36 @@ fun AdMobAdaptiveBanner(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    val adView = remember(adUnitId) {
-        val metrics = context.resources.displayMetrics
-        val adWidthDp = (metrics.widthPixels / metrics.density).toInt().coerceAtLeast(320)
-        val adaptiveSize = AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(context, adWidthDp)
-        AdView(context).apply {
-            setAdSize(adaptiveSize)
-            this.adUnitId = adUnitId
-            loadAd(AdRequest.Builder().build())
-        }
+    val adView: AdView? = remember(adUnitId) {
+        runCatching {
+            val metrics = context.resources.displayMetrics
+            val density = if (metrics.density > 0f) metrics.density else 1f
+            val adWidthDp = (metrics.widthPixels / density).toInt().coerceAtLeast(320)
+            val adaptiveSize = AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(context, adWidthDp)
+            AdView(context).apply {
+                setAdSize(adaptiveSize)
+                this.adUnitId = adUnitId
+                loadAd(AdRequest.Builder().build())
+            }
+        }.onFailure { err ->
+            Log.w("AdMobAdaptiveBanner", "Banner unavailable on this device: ${err.message}")
+        }.getOrNull()
     }
+
+    if (adView == null) return
 
     DisposableEffect(lifecycleOwner, adView) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> adView.resume()
-                Lifecycle.Event.ON_PAUSE -> adView.pause()
+                Lifecycle.Event.ON_RESUME -> runCatching { adView.resume() }
+                Lifecycle.Event.ON_PAUSE -> runCatching { adView.pause() }
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            adView.destroy()
+            runCatching { adView.destroy() }
         }
     }
 
