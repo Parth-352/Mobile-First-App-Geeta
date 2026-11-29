@@ -121,6 +121,28 @@ class GitaFirestoreRepository private constructor(
         }
     }
 
+    suspend fun updateBookmarkCompleted(shlokaId: String, completed: Boolean): Result<Unit> {
+        var docPath = "users/${authOrNull?.currentUser?.uid ?: "unauthenticated"}/bookmarks/$shlokaId"
+        return try {
+            val uid = requireUserId()
+            val safeId = shlokaId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+            val docRef = db.collection("users").document(uid).collection("bookmarks").document(safeId)
+            docPath = docRef.path
+            docRef.update(
+                mapOf(
+                    "completed" to completed,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
     suspend fun removeBookmark(shlokaId: String): Result<Unit> {
         var docPath = "users/${authOrNull?.currentUser?.uid ?: "unauthenticated"}/bookmarks/$shlokaId"
         return try {

@@ -1077,12 +1077,10 @@ class GitaViewModel(
             val shlokaContent = getShlokaById(shlokaId)
 
             if (isAuthenticated) {
-                if (existingBookmark != null && shlokaContent != null) {
-                    firestoreRepository.saveOrUpdateBookmark(
-                        shloka = shlokaContent,
-                        completed = nowCompleted,
-                        personalNote = existingBookmark.personalNote,
-                        alreadyExists = true
+                if (existingBookmark != null) {
+                    firestoreRepository.updateBookmarkCompleted(
+                        shlokaId = shlokaId,
+                        completed = nowCompleted
                     )
                 } else if (nowCompleted && shlokaContent != null) {
                     firestoreRepository.saveOrUpdateBookmark(

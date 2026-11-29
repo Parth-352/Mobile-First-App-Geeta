@@ -210,6 +210,7 @@ fun AuthScreen(
                             scope = scope,
                             onAuthCancelled = {
                                 isLoading = false
+                                errorMessage = "साइन इन रद्द झाले. कृपया सुरू ठेवण्यासाठी Google खाते निवडा."
                             }
                         )
                     },

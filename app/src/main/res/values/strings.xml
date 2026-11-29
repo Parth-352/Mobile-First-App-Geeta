@@ -33,6 +33,7 @@
     <string name="cd_back">मागे जा</string>
     <string name="cd_play_pause">आवाज सुरू किंवा थांबवा</string>
     <string name="cd_theme_toggle">संध्या / दिन थीम बदला</string>
+    <string name="cd_account_profile">खाते व सेटिंग्ज</string>
 
     <!-- Partner Portal -->
     <string name="partner_sponsored_badge">प्रायोजित • Sponsored</string>

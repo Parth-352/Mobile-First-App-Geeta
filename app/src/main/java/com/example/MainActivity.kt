@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.GraphicEq
@@ -34,12 +35,14 @@ import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.VolunteerActivism
+import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.VolunteerActivism
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -199,7 +202,7 @@ private fun GitaBodhRoot(
 
     val firebaseAuth = remember { runCatching { Firebase.auth }.getOrNull() }
     var currentUser by remember { mutableStateOf(firebaseAuth?.currentUser) }
-    var showAuthScreen by rememberSaveable { mutableStateOf(false) }
+    var skippedAuthForSession by rememberSaveable { mutableStateOf(false) }
 
     DisposableEffect(firebaseAuth) {
         if (firebaseAuth == null) {
@@ -208,7 +211,7 @@ private fun GitaBodhRoot(
             val listener = FirebaseAuth.AuthStateListener { auth ->
                 currentUser = auth.currentUser
                 if (auth.currentUser != null) {
-                    showAuthScreen = false
+                    skippedAuthForSession = false
                 }
             }
             firebaseAuth.addAuthStateListener(listener)
@@ -216,15 +219,15 @@ private fun GitaBodhRoot(
         }
     }
 
-    if (showAuthScreen && currentUser == null) {
+    if (currentUser == null && !skippedAuthForSession) {
         GitaBodhTheme(darkTheme = false) {
             Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                 AuthScreen(
                     onAuthSuccess = {
                         currentUser = firebaseAuth?.currentUser
-                        showAuthScreen = false
+                        skippedAuthForSession = false
                     },
-                    onDismiss = { showAuthScreen = false }
+                    onDismiss = { skippedAuthForSession = true }
                 )
             }
         }
@@ -249,7 +252,7 @@ private fun GitaBodhRoot(
                 viewModel = viewModel,
                 deepLinkShlokaId = deepLinkShlokaId,
                 onConsumeDeepLink = onConsumeDeepLink,
-                onRequestSignIn = { showAuthScreen = true }
+                onRequestSignIn = { skippedAuthForSession = false }
             )
         }
     }
@@ -376,8 +379,32 @@ private fun GitaBodhApp(
                                     isPlaying = preferences.ambientMusicEnabled,
                                     style = preferences.ambientMusicStyle,
                                     onClick = { showSoundSettings = true },
-                                    modifier = Modifier.padding(end = 10.dp)
+                                    modifier = Modifier.padding(end = 4.dp)
                                 )
+                                IconButton(
+                                    onClick = {
+                                        if (isSignedIn) {
+                                            showSoundSettings = true
+                                        } else {
+                                            onRequestSignIn()
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("top_bar_account_button")
+                                ) {
+                                    Icon(
+                                        imageVector = if (isSignedIn) {
+                                            Icons.Filled.AccountCircle
+                                        } else {
+                                            Icons.Outlined.AccountCircle
+                                        },
+                                        contentDescription = stringResource(R.string.cd_account_profile),
+                                        tint = if (isSignedIn) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                }
                             },
                             colors = TopAppBarDefaults.topAppBarColors(
                                 containerColor = MaterialTheme.colorScheme.background
@@ -674,10 +701,12 @@ private fun GitaBodhApp(
                     if (credentialManager != null) {
                         performGoogleSignOut(
                             credentialManager = credentialManager,
-                            scope = scope
+                            scope = scope,
+                            onSignOutComplete = { onRequestSignIn() }
                         )
                     } else {
                         runCatching { Firebase.auth.signOut() }
+                        onRequestSignIn()
                     }
                 },
                 onDismiss = { showSoundSettings = false }

@@ -397,7 +397,12 @@ class GitaAiRepository {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Ask Gita failed", e)
-            Result.failure(Exception("गीता मार्गदर्शन मिळवताना अडचण आली. कृपया इंटरनेट कनेक्शन तपासून पुन्हा प्रयत्न करा."))
+            Result.failure(
+                Exception(
+                    e.localizedMessage?.takeIf { it.isNotBlank() }
+                        ?: "गीता मार्गदर्शन मिळवताना अडचण आली. कृपया इंटरनेट कनेक्शन तपासून पुन्हा प्रयत्न करा."
+                )
+            )
         }
     }
 
