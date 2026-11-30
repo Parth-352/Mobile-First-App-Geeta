@@ -9,6 +9,8 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.PersistentCacheSettings
+import com.google.firebase.firestore.firestoreSettings
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -17,21 +19,36 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeoutOrNull
 
 class GitaFirestoreRepository private constructor(
-    private val dbProvider: () -> FirebaseFirestore
+    private val dbProvider: () -> FirebaseFirestore,
+    private val isOnlineProvider: () -> Boolean
 ) {
 
-    constructor(db: FirebaseFirestore) : this({ db })
+    constructor(db: FirebaseFirestore) : this({ db }, { true })
 
-    constructor(context: Context) : this({
-        FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        )
-    })
+    constructor(context: Context) : this(
+        dbProvider = {
+            val appCtx = context.applicationContext
+            FirebaseFirestore.getInstance(
+                appCtx.getString(R.string.firestore_database_id)
+            ).apply {
+                runCatching {
+                    firestoreSettings = firestoreSettings {
+                        setLocalCacheSettings(PersistentCacheSettings.newBuilder().build())
+                    }
+                }
+            }
+        },
+        isOnlineProvider = {
+            NetworkMonitor.getInstance(context.applicationContext).isCurrentlyOnline()
+        }
+    )
 
     companion object {
         const val BOOTSTRAP_ADMIN_EMAIL = "spideylame@gmail.com"
+        private const val OFFLINE_WRITE_GRACE_MS = 350L
     }
 
     private val db: FirebaseFirestore by lazy { dbProvider() }
@@ -40,7 +57,20 @@ class GitaFirestoreRepository private constructor(
 
     private fun requireUserId(): String {
         return authOrNull?.currentUser?.uid
-            ?: throw IllegalStateException("कृपया प्रथम Google ने साइन इन करा.")
+            ?: throw IllegalStateException("कृपया प्रथम साइन इन करा.")
+    }
+
+    /**
+     * Firestore persists mutations to its local disk cache immediately and syncs automatically
+     * once connectivity returns, but [Task.await] waits for server ACK. When offline, we queue
+     * the write and return immediately after a brief grace window so UI never hangs!
+     */
+    private suspend fun <T> com.google.android.gms.tasks.Task<T>.awaitOfflineSafe() {
+        if (isOnlineProvider()) {
+            withTimeoutOrNull(8_000L) { await() }
+        } else {
+            withTimeoutOrNull(OFFLINE_WRITE_GRACE_MS) { await() }
+        }
     }
 
     fun isCurrentUserBootstrapAdmin(): Boolean {
@@ -98,7 +128,7 @@ class GitaFirestoreRepository private constructor(
                 if (sanitizedNote != null) {
                     updateMap["personalNote"] = sanitizedNote
                 }
-                docRef.update(updateMap).await()
+                docRef.update(updateMap).awaitOfflineSafe()
             } else {
                 val createMap = mutableMapOf<String, Any?>(
                     "chapter" to shloka.chapter.coerceIn(1, 18),
@@ -110,7 +140,7 @@ class GitaFirestoreRepository private constructor(
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 ).filterValues { it != null }
-                docRef.set(createMap).await()
+                docRef.set(createMap).awaitOfflineSafe()
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -133,7 +163,7 @@ class GitaFirestoreRepository private constructor(
                     "completed" to completed,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-            ).await()
+            ).awaitOfflineSafe()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -150,7 +180,7 @@ class GitaFirestoreRepository private constructor(
             val safeId = shlokaId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
             val docRef = db.collection("users").document(uid).collection("bookmarks").document(safeId)
             docPath = docRef.path
-            docRef.delete().await()
+            docRef.delete().awaitOfflineSafe()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -209,7 +239,7 @@ class GitaFirestoreRepository private constructor(
                 "actionSteps" to answer.actionSteps.map { it.trim().take(290) }.filter { it.isNotBlank() }.take(5),
                 "createdAt" to FieldValue.serverTimestamp()
             )
-            docRef.set(payload).await()
+            docRef.set(payload).awaitOfflineSafe()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -225,7 +255,7 @@ class GitaFirestoreRepository private constructor(
             val uid = requireUserId()
             val docRef = db.collection("users").document(uid).collection("questions").document(questionId)
             docPath = docRef.path
-            docRef.delete().await()
+            docRef.delete().awaitOfflineSafe()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -246,11 +276,25 @@ class GitaFirestoreRepository private constructor(
             val userDoc = db.collection("users").document(uid)
             val bookmarksSnap = userDoc.collection("bookmarks").get().await()
             val questionsSnap = userDoc.collection("questions").get().await()
+            val partnerSnap = runCatching {
+                db.collection("partner_requests")
+                    .whereEqualTo("submitterUid", uid)
+                    .get()
+                    .await()
+            }.getOrNull()
 
-            val batch = db.batch()
-            bookmarksSnap.documents.forEach { batch.delete(it.reference) }
-            questionsSnap.documents.forEach { batch.delete(it.reference) }
-            batch.commit().await()
+            val allRefs = buildList {
+                bookmarksSnap.documents.forEach { add(it.reference) }
+                questionsSnap.documents.forEach { add(it.reference) }
+                partnerSnap?.documents?.forEach { add(it.reference) }
+            }
+
+            // Firestore batches allow up to 500 ops each
+            allRefs.chunked(400).forEach { chunk ->
+                val batch = db.batch()
+                chunk.forEach { ref -> batch.delete(ref) }
+                batch.commit().await()
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e

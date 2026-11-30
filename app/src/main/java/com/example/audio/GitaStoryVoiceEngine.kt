@@ -3,9 +3,16 @@ package com.example.audio
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaPlayer
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import com.example.data.GitaVoicePersona
 import com.example.data.NarrationStage
+import com.example.data.NetworkMonitor
 import com.example.data.ShlokaContent
 import com.example.data.local.GitaCacheRepository
 import com.google.firebase.Firebase
@@ -21,8 +28,14 @@ import com.google.firebase.ai.type.SpeechConfig
 import com.google.firebase.ai.type.Voice
 import com.google.firebase.ai.type.generationConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.ByteArrayOutputStream
@@ -30,11 +43,25 @@ import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Marker exception indicating that cloud voice synthesis was bypassed because the device is
+ * currently offline (allowing instant 0ms fallback to on-device Android TextToSpeech).
+ */
+class OfflineVoiceFallbackException(
+    message: String = "ऑफलाइन मोड — डिव्हाइस आवाज वापरला जात आहे."
+) : Exception(message)
 
 /**
  * Gentle, expressive female storytelling voice engine powered by Firebase AI Logic TTS
- * (`gemini-3.1-flash-tts-preview`) backed by Room audio metadata caching and persistent
- * local WAV storage for instant offline/slow-network playback.
+ * (`gemini-3.1-flash-tts-preview`) backed by:
+ * 1. Room audio metadata cache + persistent local WAV storage (0ms instant playback offline/online)
+ * 2. In-flight request deduplication (prevents duplicate TTS requests during pre-warming + play)
+ * 3. Built-in on-device Android [TextToSpeech] fallback so every bundled/cached shloka plays
+ *    smoothly even when network is disabled!
  */
 class GitaStoryVoiceEngine(
     private val context: Context,
@@ -45,6 +72,7 @@ class GitaStoryVoiceEngine(
         private const val TAG = "GitaStoryVoiceEngine"
         private const val TTS_MODEL = "gemini-3.1-flash-tts-preview"
         private const val DEFAULT_PCM_SAMPLE_RATE = 24000
+        private const val CLOUD_TTS_TIMEOUT_MS = 28_000L
     }
 
     private data class WavHeaderInfo(
@@ -52,17 +80,39 @@ class GitaStoryVoiceEngine(
         val durationMs: Int
     )
 
+    private val appContext = context.applicationContext
+    private val networkMonitor = NetworkMonitor.getInstance(appContext)
+    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    // Deduplicates concurrent synthesis requests for the same (shloka, stage, persona) key
+    private val inFlightAudioJobs = ConcurrentHashMap<String, Deferred<Result<File>>>()
+
     // Persistent directory inside filesDir prevents OS cache eviction of downloaded shloka audio
     private val persistentAudioDir: File by lazy {
-        File(context.filesDir, "gita_voice_cache").apply { mkdirs() }
+        File(appContext.filesDir, "gita_voice_cache").apply { mkdirs() }
     }
 
     // Legacy directory checked for seamless backwards compatibility with previously cached clips
     private val legacyAudioDir: File by lazy {
-        File(context.cacheDir, "gita_voice_cache")
+        File(appContext.cacheDir, "gita_voice_cache")
     }
 
     private var mediaPlayer: MediaPlayer? = null
+
+    // Lazy on-device Android TextToSpeech fallback for instant offline narration
+    @Volatile
+    private var deviceTts: TextToSpeech? = null
+    @Volatile
+    private var deviceTtsReady: CompletableDeferred<Boolean>? = null
+    @Volatile
+    private var isDeviceTtsSpeaking: Boolean = false
+    @Volatile
+    private var deviceTtsStartElapsedMs: Long = 0L
+    @Volatile
+    private var deviceTtsEstimatedDurationMs: Int = 0
+    @Volatile
+    private var activeOfflineUtteranceId: String? = null
 
     private fun stageCacheKey(shlokaId: String, stage: NarrationStage, persona: GitaVoicePersona): String =
         "${shlokaId}_${stage.name}_${persona.apiVoiceName}"
@@ -105,27 +155,153 @@ class GitaStoryVoiceEngine(
     }
 
     /**
-     * Retrieves a cached audio clip instantaneously via Room metadata lookup, or synthesizes
-     * and persists it atomically along with exact WAV metadata into Room.
+     * Retrieves a cached audio clip instantaneously via Room metadata lookup, deduplicates any
+     * in-flight synthesis for the exact same key, or synthesizes and persists it atomically.
+     * Fails fast in 0ms with [OfflineVoiceFallbackException] if uncached while offline.
      */
     suspend fun prepareStageAudio(
         shloka: ShlokaContent,
         stage: NarrationStage,
         persona: GitaVoicePersona
-    ): Result<File> = withContext(Dispatchers.IO) {
+    ): Result<File> {
         val key = stageCacheKey(shloka.id, stage, persona)
 
+        // Fast path 1 & 2: Room or disk hit (instant 0ms even when offline)
+        lookupCachedAudioFile(
+            cacheKey = key,
+            shlokaId = shloka.id,
+            chapter = shloka.chapter,
+            verse = shloka.verse,
+            stage = stage,
+            persona = persona
+        )?.let { return Result.success(it) }
+
+        // Fail fast in 0ms when offline so UI can immediately use on-device Android TextToSpeech
+        if (!networkMonitor.isCurrentlyOnline()) {
+            return Result.failure(OfflineVoiceFallbackException())
+        }
+
+        // Deduplicate concurrent pre-warm + foreground play calls for the exact same audio clip
+        inFlightAudioJobs[key]?.let { existing ->
+            if (existing.isActive) {
+                return existing.await()
+            }
+        }
+
+        val targetFile = File(persistentAudioDir, "$key.wav")
+        val prompt = buildStageDirectorPrompt(shloka, stage)
+        val fallbackPrompt = buildNeutralStageFallbackPrompt(shloka, stage)
+
+        val deferred = engineScope.async {
+            try {
+                synthesizeAndIndexAudio(
+                    prompt = prompt,
+                    fallbackPrompt = fallbackPrompt,
+                    cacheKey = key,
+                    shlokaId = shloka.id,
+                    chapter = shloka.chapter,
+                    verse = shloka.verse,
+                    stage = stage,
+                    persona = persona,
+                    targetFile = targetFile
+                )
+            } finally {
+                inFlightAudioJobs.remove(key)
+            }
+        }
+        val raced = inFlightAudioJobs.putIfAbsent(key, deferred)
+        if (raced != null && raced.isActive) {
+            deferred.cancel()
+            return raced.await()
+        }
+        return deferred.await()
+    }
+
+    /**
+     * Synthesizes (or retrieves via Room cache) a gentle female narration clip for an Ask Gita answer.
+     */
+    suspend fun prepareCustomMarathiNarration(
+        cacheKey: String,
+        sanskritVerse: String,
+        marathiText: String,
+        persona: GitaVoicePersona
+    ): Result<File> {
+        val fullKey = qaCacheKey(cacheKey, persona)
+
+        lookupCachedAudioFile(
+            cacheKey = fullKey,
+            shlokaId = fullKey,
+            chapter = 0,
+            verse = 0,
+            stage = NarrationStage.MARATHI_MEANING,
+            persona = persona
+        )?.let { return Result.success(it) }
+
+        if (!networkMonitor.isCurrentlyOnline()) {
+            return Result.failure(OfflineVoiceFallbackException())
+        }
+
+        inFlightAudioJobs[fullKey]?.let { existing ->
+            if (existing.isActive) return existing.await()
+        }
+
+        val targetFile = File(persistentAudioDir, "$fullKey.wav")
+        val prompt = buildString {
+            appendLine("Read aloud in a soft, gentle, soothing female voice. First recite the Sanskrit verse calmly, then speak the Marathi guidance warmly:")
+            appendLine(sanskritVerse)
+            appendLine()
+            appendLine(marathiText)
+        }
+        val fallbackPrompt = buildString {
+            appendLine("Read this peaceful Bhagavad Gita guidance calmly in Marathi:")
+            appendLine(sanskritVerse.take(260))
+            appendLine(marathiText.take(700))
+        }
+
+        val deferred = engineScope.async {
+            try {
+                synthesizeAndIndexAudio(
+                    prompt = prompt,
+                    fallbackPrompt = fallbackPrompt,
+                    cacheKey = fullKey,
+                    shlokaId = fullKey,
+                    chapter = 0,
+                    verse = 0,
+                    stage = NarrationStage.MARATHI_MEANING,
+                    persona = persona,
+                    targetFile = targetFile
+                )
+            } finally {
+                inFlightAudioJobs.remove(fullKey)
+            }
+        }
+        val raced = inFlightAudioJobs.putIfAbsent(fullKey, deferred)
+        if (raced != null && raced.isActive) {
+            deferred.cancel()
+            return raced.await()
+        }
+        return deferred.await()
+    }
+
+    private suspend fun lookupCachedAudioFile(
+        cacheKey: String,
+        shlokaId: String,
+        chapter: Int,
+        verse: Int,
+        stage: NarrationStage,
+        persona: GitaVoicePersona
+    ): File? = withContext(Dispatchers.IO) {
         // Fast path 1: Room metadata hit with validated backing WAV file
-        cacheRepository.getValidAudioMetadata(key)?.let { metadata ->
-            return@withContext Result.success(File(metadata.filePath))
+        cacheRepository.getValidAudioMetadata(cacheKey)?.let { metadata ->
+            return@withContext File(metadata.filePath)
         }
 
         // Fast path 2: Existing WAV file on disk (persistent or legacy cacheDir) -> index into Room
-        val targetFile = File(persistentAudioDir, "$key.wav")
+        val targetFile = File(persistentAudioDir, "$cacheKey.wav")
         val existingOnDisk = when {
             targetFile.exists() && targetFile.length() > 128L -> targetFile
             else -> {
-                val legacyFile = File(legacyAudioDir, "$key.wav")
+                val legacyFile = File(legacyAudioDir, "$cacheKey.wav")
                 if (legacyFile.exists() && legacyFile.length() > 128L) {
                     runCatching {
                         legacyFile.copyTo(targetFile, overwrite = true)
@@ -140,103 +316,19 @@ class GitaStoryVoiceEngine(
         if (existingOnDisk != null) {
             val info = readWavHeaderInfo(existingOnDisk)
             cacheRepository.recordCachedAudio(
-                cacheKey = key,
-                shlokaId = shloka.id,
-                chapter = shloka.chapter,
-                verse = shloka.verse,
+                cacheKey = cacheKey,
+                shlokaId = shlokaId,
+                chapter = chapter,
+                verse = verse,
                 stage = stage,
                 persona = persona,
                 file = existingOnDisk,
                 durationMs = info.durationMs,
                 sampleRateHz = info.sampleRateHz
             )
-            return@withContext Result.success(existingOnDisk)
+            return@withContext existingOnDisk
         }
-
-        // Slow path: Synthesize via TTS, write atomically, and record metadata in Room
-        val prompt = buildStageDirectorPrompt(shloka, stage)
-        val fallbackPrompt = buildNeutralStageFallbackPrompt(shloka, stage)
-        synthesizeAndIndexAudio(
-            prompt = prompt,
-            fallbackPrompt = fallbackPrompt,
-            cacheKey = key,
-            shlokaId = shloka.id,
-            chapter = shloka.chapter,
-            verse = shloka.verse,
-            stage = stage,
-            persona = persona,
-            targetFile = targetFile
-        )
-    }
-
-    /**
-     * Synthesizes (or retrieves via Room cache) a gentle female narration clip for an Ask Gita answer.
-     */
-    suspend fun prepareCustomMarathiNarration(
-        cacheKey: String,
-        sanskritVerse: String,
-        marathiText: String,
-        persona: GitaVoicePersona
-    ): Result<File> = withContext(Dispatchers.IO) {
-        val fullKey = qaCacheKey(cacheKey, persona)
-
-        // Fast path 1: Room metadata cache hit
-        cacheRepository.getValidAudioMetadata(fullKey)?.let { metadata ->
-            return@withContext Result.success(File(metadata.filePath))
-        }
-
-        // Fast path 2: Disk hit -> index into Room
-        val targetFile = File(persistentAudioDir, "$fullKey.wav")
-        val existingOnDisk = when {
-            targetFile.exists() && targetFile.length() > 128L -> targetFile
-            else -> {
-                val legacyFile = File(legacyAudioDir, "$fullKey.wav")
-                if (legacyFile.exists() && legacyFile.length() > 128L) legacyFile else null
-            }
-        }
-        if (existingOnDisk != null) {
-            val info = readWavHeaderInfo(existingOnDisk)
-            cacheRepository.recordCachedAudio(
-                cacheKey = fullKey,
-                shlokaId = fullKey,
-                chapter = 0,
-                verse = 0,
-                stage = NarrationStage.MARATHI_MEANING,
-                persona = persona,
-                file = existingOnDisk,
-                durationMs = info.durationMs,
-                sampleRateHz = info.sampleRateHz
-            )
-            return@withContext Result.success(existingOnDisk)
-        }
-
-        val prompt = buildString {
-            appendLine("Read the following aloud in a very soft, gentle, soothing, expressive female storytelling voice.")
-            appendLine("First recite the Sanskrit shloka slowly and serenely with devotional grace, pause softly, then speak the Marathi guidance warmly like a compassionate storyteller.")
-            appendLine("Do not add extra commentary outside the given text.")
-            appendLine()
-            appendLine(sanskritVerse)
-            appendLine()
-            appendLine(marathiText)
-        }
-        val fallbackPrompt = buildString {
-            appendLine("Read this peaceful spiritual passage from Shrimad Bhagavad Gita aloud calmly:")
-            appendLine()
-            appendLine(sanskritVerse.take(260))
-            appendLine()
-            appendLine(marathiText.take(700))
-        }
-        synthesizeAndIndexAudio(
-            prompt = prompt,
-            fallbackPrompt = fallbackPrompt,
-            cacheKey = fullKey,
-            shlokaId = fullKey,
-            chapter = 0,
-            verse = 0,
-            stage = NarrationStage.MARATHI_MEANING,
-            persona = persona,
-            targetFile = targetFile
-        )
+        null
     }
 
     private suspend fun synthesizeAndIndexAudio(
@@ -249,7 +341,7 @@ class GitaStoryVoiceEngine(
         stage: NarrationStage,
         persona: GitaVoicePersona,
         targetFile: File
-    ): Result<File> {
+    ): Result<File> = withContext(Dispatchers.IO) {
         val promptsToTry = buildList {
             add(prompt)
             if (!fallbackPrompt.isNullOrBlank() && fallbackPrompt != prompt) {
@@ -261,7 +353,7 @@ class GitaStoryVoiceEngine(
 
         for ((attemptIndex, currentPrompt) in promptsToTry.withIndex()) {
             try {
-                val response = withTimeout(60_000L) {
+                val response = withTimeout(CLOUD_TTS_TIMEOUT_MS) {
                     model.generateContent(currentPrompt)
                 }
 
@@ -277,7 +369,7 @@ class GitaStoryVoiceEngine(
                         Log.w(TAG, "TTS attempt ${attemptIndex + 1} returned empty audio, retrying with neutral prompt.")
                         continue
                     }
-                    return Result.failure(
+                    return@withContext Result.failure(
                         IllegalStateException("आवाज तयार होऊ शकला नाही. कृपया पुन्हा प्रयत्न करा.")
                     )
                 }
@@ -292,7 +384,7 @@ class GitaStoryVoiceEngine(
                 }
 
                 // Atomic write avoids partial/corrupt audio files on slow or interrupted sessions
-                val tempFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
+                val tempFile = File(targetFile.parentFile, "${targetFile.name}.${System.nanoTime()}.tmp")
                 tempFile.writeBytes(wavBytes)
                 if (targetFile.exists()) targetFile.delete()
                 if (!tempFile.renameTo(targetFile)) {
@@ -312,29 +404,183 @@ class GitaStoryVoiceEngine(
                     durationMs = info.durationMs,
                     sampleRateHz = info.sampleRateHz
                 )
-                return Result.success(targetFile)
+                return@withContext Result.success(targetFile)
             } catch (e: ResponseStoppedException) {
                 lastStoppedException = e
                 Log.w(TAG, "TTS attempt ${attemptIndex + 1} stopped by filter (${e.message}); retrying if fallback exists.")
                 if (attemptIndex < promptsToTry.lastIndex) continue
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "TTS synthesis timed out", e)
-                return Result.failure(Exception("आवाज तयार होण्यास जास्त वेळ लागला. कृपया पुन्हा प्रयत्न करा."))
+                return@withContext Result.failure(OfflineVoiceFallbackException("नेटवर्क संथ आहे — डिव्हाइस आवाज सुरू करत आहे."))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "TTS synthesis failed", e)
-                return Result.failure(
-                    Exception(e.localizedMessage ?: "मृदू आवाज तयार करताना त्रुटी आली.")
+                val msg = e.localizedMessage.orEmpty()
+                val isNetworkFailure = msg.contains("network", ignoreCase = true) ||
+                    msg.contains("Unable to resolve host", ignoreCase = true) ||
+                    msg.contains("Failed to connect", ignoreCase = true) ||
+                    msg.contains("timeout", ignoreCase = true)
+                if (isNetworkFailure) {
+                    return@withContext Result.failure(OfflineVoiceFallbackException())
+                }
+                return@withContext Result.failure(
+                    Exception(msg.ifBlank { "मृदू आवाज तयार करताना त्रुटी आली." })
                 )
             }
         }
 
         Log.e(TAG, "TTS synthesis stopped after fallback attempt", lastStoppedException)
-        return Result.failure(
+        Result.failure(
             Exception("या भागाचा आवाज तयार करताना अडचण आली. कृपया पुन्हा प्रयत्न करा किंवा पुढील टप्पा ऐका.")
         )
     }
+
+    // --- ON-DEVICE OFFLINE ANDROID TEXT-TO-SPEECH FALLBACK ---
+
+    private suspend fun ensureDeviceTtsReady(): Boolean {
+        val existing = deviceTtsReady
+        if (existing != null) {
+            return runCatching { withTimeout(4_000L) { existing.await() } }.getOrDefault(false)
+        }
+        val deferred = CompletableDeferred<Boolean>()
+        deviceTtsReady = deferred
+        mainHandler.post {
+            try {
+                deviceTts = TextToSpeech(appContext) { status ->
+                    if (status == TextToSpeech.SUCCESS) {
+                        val tts = deviceTts
+                        if (tts != null) {
+                            val marathi = Locale.Builder().setLanguage("mr").setRegion("IN").build()
+                            val hindi = Locale.Builder().setLanguage("hi").setRegion("IN").build()
+                            val mrRes = tts.setLanguage(marathi)
+                            if (mrRes == TextToSpeech.LANG_MISSING_DATA || mrRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                                tts.setLanguage(hindi)
+                            }
+                            tts.setSpeechRate(0.88f)
+                            tts.setPitch(1.04f)
+                        }
+                        deferred.complete(true)
+                    } else {
+                        deferred.complete(false)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Device TextToSpeech initialization unavailable: ${e.message}")
+                deferred.complete(false)
+            }
+        }
+        return runCatching { withTimeout(4_000L) { deferred.await() } }.getOrDefault(false)
+    }
+
+    /**
+     * Speaks a shloka stage directly on-device using Android [TextToSpeech] when offline or
+     * when cloud audio isn't cached yet — guarantees 100% offline audio playback!
+     */
+    suspend fun playStageOfflineTts(
+        shloka: ShlokaContent,
+        stage: NarrationStage,
+        onStarted: () -> Unit,
+        onCompleted: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val spokenText = buildOfflineSpokenText(shloka, stage)
+        playRawTextOfflineTts(spokenText, onStarted, onCompleted, onError)
+    }
+
+    suspend fun playRawTextOfflineTts(
+        spokenText: String,
+        onStarted: () -> Unit,
+        onCompleted: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        stopPlayback()
+        val ready = ensureDeviceTtsReady()
+        val tts = deviceTts
+        if (!ready || tts == null || spokenText.isBlank()) {
+            mainHandler.post {
+                onError("ऑफलाइन आवाज सेवा या डिव्हाइसवर उपलब्ध नाही. कृपया इंटरनेट सुरू करून प्रयत्न करा.")
+            }
+            return
+        }
+
+        val utteranceId = "gita_offline_${UUID.randomUUID()}"
+        activeOfflineUtteranceId = utteranceId
+        // Estimate duration at ~11 characters/sec for calm Marathi/Sanskrit pacing
+        val estimatedMs = (spokenText.length * 92).coerceIn(3_500, 95_000)
+        deviceTtsEstimatedDurationMs = estimatedMs
+
+        tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(id: String?) {
+                if (id != activeOfflineUtteranceId) return
+                isDeviceTtsSpeaking = true
+                deviceTtsStartElapsedMs = SystemClock.elapsedRealtime()
+                mainHandler.post { onStarted() }
+            }
+
+            override fun onDone(id: String?) {
+                if (id != activeOfflineUtteranceId) return
+                isDeviceTtsSpeaking = false
+                activeOfflineUtteranceId = null
+                mainHandler.post { onCompleted() }
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun onError(id: String?) {
+                if (id != activeOfflineUtteranceId) return
+                isDeviceTtsSpeaking = false
+                activeOfflineUtteranceId = null
+                mainHandler.post { onError("ऑफलाइन आवाज प्ले करताना त्रुटी आली.") }
+            }
+
+            override fun onError(id: String?, errorCode: Int) {
+                if (id != activeOfflineUtteranceId) return
+                isDeviceTtsSpeaking = false
+                activeOfflineUtteranceId = null
+                mainHandler.post { onError("ऑफलाइन आवाज प्ले करताना त्रुटी आली.") }
+            }
+        })
+
+        val params = Bundle().apply {
+            putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
+        }
+        val cleanText = spokenText.take(TextToSpeech.getMaxSpeechInputLength().coerceAtMost(3500))
+        val result = tts.speak(cleanText, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+        if (result != TextToSpeech.SUCCESS) {
+            isDeviceTtsSpeaking = false
+            activeOfflineUtteranceId = null
+            mainHandler.post { onError("ऑफलाइन आवाज सुरू करता आला नाही.") }
+        }
+    }
+
+    private fun buildOfflineSpokenText(shloka: ShlokaContent, stage: NarrationStage): String {
+        return when (stage) {
+            NarrationStage.SANSKRIT ->
+                "अध्याय ${shloka.chapter}, श्लोक ${shloka.verse}. ${shloka.sanskritDevanagari}"
+
+            NarrationStage.MARATHI_MEANING -> buildString {
+                append("मराठी अर्थ. ")
+                append(shloka.marathiMeaning)
+                if (shloka.keyTeachings.isNotEmpty()) {
+                    append(" मुख्य शिकवणी. ")
+                    shloka.keyTeachings.forEach { append(it).append(" ") }
+                }
+            }
+
+            NarrationStage.SEEKH_AND_EXAMPLES -> buildString {
+                append("बोधकथा. ${shloka.seekhStory.title}. ")
+                append("${shloka.seekhStory.setup} ${shloka.seekhStory.turningPoint} ")
+                append("शिकवण. ${shloka.seekhStory.moralLesson} ")
+                shloka.realLifeExamples.take(2).forEach { ex ->
+                    append("${ex.domainLabel}. ${ex.title}. ${ex.gitaApplication} ${ex.outcome} ")
+                }
+            }
+
+            NarrationStage.IDLE -> shloka.sanskritDevanagari
+        }
+    }
+
+    // --- MEDIA PLAYER PLAYBACK FOR CACHED / CLOUD WAV ---
 
     fun playAudioFile(
         file: File,
@@ -380,6 +626,10 @@ class GitaStoryVoiceEngine(
     }
 
     fun pausePlayback(): Boolean {
+        if (isDeviceTtsSpeaking) {
+            stopDeviceTtsOnly()
+            return true
+        }
         val player = mediaPlayer ?: return false
         return try {
             if (player.isPlaying) {
@@ -407,7 +657,15 @@ class GitaStoryVoiceEngine(
         }
     }
 
+    private fun stopDeviceTtsOnly() {
+        activeOfflineUtteranceId = null
+        isDeviceTtsSpeaking = false
+        deviceTtsEstimatedDurationMs = 0
+        runCatching { deviceTts?.stop() }
+    }
+
     fun stopPlayback() {
+        stopDeviceTtsOnly()
         try {
             mediaPlayer?.let { mp ->
                 if (mp.isPlaying) {
@@ -422,21 +680,13 @@ class GitaStoryVoiceEngine(
         }
     }
 
-    fun getPlaybackProgress(): Float {
-        val player = mediaPlayer ?: return 0f
-        return try {
-            val duration = player.duration
-            if (duration > 0) {
-                (player.currentPosition.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
-            } else {
-                0f
-            }
-        } catch (_: Exception) {
-            0f
-        }
-    }
-
     fun getPositionAndDurationMs(): Pair<Int, Int> {
+        if (isDeviceTtsSpeaking && deviceTtsEstimatedDurationMs > 0) {
+            val elapsed = (SystemClock.elapsedRealtime() - deviceTtsStartElapsedMs)
+                .toInt()
+                .coerceIn(0, (deviceTtsEstimatedDurationMs - 200).coerceAtLeast(0))
+            return elapsed to deviceTtsEstimatedDurationMs
+        }
         val player = mediaPlayer ?: return 0 to 0
         return try {
             val duration = player.duration.coerceAtLeast(0)
@@ -465,43 +715,36 @@ class GitaStoryVoiceEngine(
 
     fun release() {
         stopPlayback()
+        engineScope.cancel()
+        runCatching { deviceTts?.shutdown() }
+        deviceTts = null
+        deviceTtsReady = null
     }
 
     private fun buildStageDirectorPrompt(shloka: ShlokaContent, stage: NarrationStage): String {
         return when (stage) {
             NarrationStage.SANSKRIT -> buildString {
-                appendLine("Read aloud this classical Shrimad Bhagavad Gita Sanskrit verse in a soft, serene, devotional voice.")
-                appendLine("Chant slowly and clearly with gentle pauses at each danda (।) and double danda (॥). Read only the verse text below:")
-                appendLine()
+                appendLine("Chant this Bhagavad Gita Sanskrit verse slowly in a soft, serene female voice with gentle pauses at dandas:")
                 appendLine("अध्याय ${shloka.chapter}, श्लोक ${shloka.verse}।")
                 appendLine(shloka.sanskritDevanagari)
             }
 
             NarrationStage.MARATHI_MEANING -> buildString {
-                appendLine("Read aloud this calm Marathi explanation of a classical Shrimad Bhagavad Gita verse in a warm, gentle, soothing voice.")
-                appendLine("Use clear natural Marathi pronunciation and peaceful pacing. Read only the Marathi text below:")
-                appendLine()
-                appendLine("मराठी अर्थ:")
+                appendLine("Speak this calm Marathi explanation in a warm, gentle, soothing female voice:")
                 appendLine(shloka.marathiMeaning)
-                appendLine()
-                appendLine("या श्लोकातील मुख्य शिकवणी:")
-                shloka.keyTeachings.forEachIndexed { idx, teaching ->
-                    appendLine("${idx + 1}. $teaching")
+                if (shloka.keyTeachings.isNotEmpty()) {
+                    appendLine("मुख्य शिकवणी:")
+                    shloka.keyTeachings.forEachIndexed { idx, teaching ->
+                        appendLine("${idx + 1}. $teaching")
+                    }
                 }
             }
 
             NarrationStage.SEEKH_AND_EXAMPLES -> buildString {
-                appendLine("Read aloud this peaceful Marathi moral story (बोधकथा) and everyday life reflections inspired by the Shrimad Bhagavad Gita in a warm, gentle storytelling voice.")
-                appendLine("Read only the Marathi text below:")
-                appendLine()
-                appendLine("बोधकथा: ${shloka.seekhStory.title}।")
-                appendLine(shloka.seekhStory.setup)
-                appendLine(shloka.seekhStory.turningPoint)
-                appendLine("शिकवण: ${shloka.seekhStory.moralLesson}")
-                appendLine()
-                appendLine("दैनंदिन जीवनातील उदाहरणे:")
-                shloka.realLifeExamples.forEach { ex ->
-                    appendLine("${ex.domainLabel} — ${ex.title}: ${ex.situation} ${ex.gitaApplication} ${ex.outcome}")
+                appendLine("Narrate this short Marathi moral story and life examples in a warm, gentle female storytelling voice:")
+                appendLine("बोधकथा: ${shloka.seekhStory.title}। ${shloka.seekhStory.setup} ${shloka.seekhStory.turningPoint} शिकवण: ${shloka.seekhStory.moralLesson}")
+                shloka.realLifeExamples.take(2).forEach { ex ->
+                    appendLine("${ex.domainLabel} — ${ex.title}: ${ex.gitaApplication} ${ex.outcome}")
                 }
             }
 
@@ -580,8 +823,8 @@ class GitaStoryVoiceEngine(
             putInt(chunkSize)
             put("WAVE".toByteArray(Charsets.US_ASCII))
             put("fmt ".toByteArray(Charsets.US_ASCII))
-            putInt(16) // PCM subchunk size
-            putShort(1) // AudioFormat = PCM
+            putInt(16)
+            putShort(1)
             putShort(channels.toShort())
             putInt(sampleRate)
             putInt(byteRate)

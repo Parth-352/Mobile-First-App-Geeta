@@ -7,6 +7,9 @@ import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import com.example.R
+import com.example.core.AppAnalytics
+import com.example.core.AppErrorTracker
+import com.example.data.NetworkMonitor
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
@@ -63,6 +66,7 @@ class AuthSessionManager(context: Context) {
     }
 
     private val appContext = context.applicationContext
+    private val networkMonitor = NetworkMonitor.getInstance(appContext)
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val firebaseAuth: FirebaseAuth? = runCatching { Firebase.auth }.getOrNull()
 
@@ -107,6 +111,9 @@ class AuthSessionManager(context: Context) {
         if (existingUser != null) {
             return AuthSessionState.Authenticated(existingUser)
         }
+        if (!networkMonitor.isCurrentlyOnline()) {
+            return AuthSessionState.Unauthenticated()
+        }
         val explicitlySignedOut = prefs.getBoolean(KEY_EXPLICIT_SIGN_OUT, false)
         val hadSignedInBefore = prefs.getBoolean(KEY_HAD_SIGNED_IN, false)
         return if (!explicitlySignedOut && hadSignedInBefore) {
@@ -139,11 +146,12 @@ class AuthSessionManager(context: Context) {
 
         val now = System.currentTimeMillis()
         val currentUser = auth.currentUser
+        val online = networkMonitor.isCurrentlyOnline()
 
-        // Case 1: Firebase already has a persisted user on disk across app restarts.
+        // Case 1: Firebase already has a persisted user on disk across app restarts (Google or Phone).
         if (currentUser != null) {
             markSignedInPersisted()
-            if (!forceCheck && now - lastTokenValidationMs < TOKEN_CHECK_INTERVAL_MS) {
+            if (!online || (!forceCheck && now - lastTokenValidationMs < TOKEN_CHECK_INTERVAL_MS)) {
                 _sessionState.value = AuthSessionState.Authenticated(currentUser)
                 return
             }
@@ -171,7 +179,7 @@ class AuthSessionManager(context: Context) {
                 // Silent recovery not available — cleanly clear the stale token so the user never sees invalid-token errors.
                 clearStaleSession(credentialManager)
                 _sessionState.value = AuthSessionState.Unauthenticated(
-                    noticeMessage = "तुमच्या खात्याची सत्र मुदत संपली आहे. कृपया पुन्हा Google ने साइन इन करा."
+                    noticeMessage = "तुमच्या खात्याची सत्र मुदत संपली आहे. कृपया पुन्हा साइन इन करा."
                 )
             } finally {
                 isRestoringOrRefreshing = false
@@ -179,9 +187,9 @@ class AuthSessionManager(context: Context) {
             return
         }
 
-        // Case 2: No persisted FirebaseUser — try silent Credential Manager restore if user didn't sign out explicitly.
+        // Case 2: No persisted FirebaseUser — skip network restore immediately if offline or explicitly signed out.
         val explicitlySignedOut = prefs.getBoolean(KEY_EXPLICIT_SIGN_OUT, false)
-        if (explicitlySignedOut || credentialManager == null) {
+        if (!online || explicitlySignedOut || credentialManager == null) {
             _sessionState.value = AuthSessionState.Unauthenticated()
             return
         }
@@ -326,12 +334,60 @@ class AuthSessionManager(context: Context) {
         }
     }
 
+    /**
+     * Permanently deletes the signed-in Firebase Auth account after purging cloud & local data.
+     * Returns clear, specific error explanations if recent re-authentication is required.
+     */
+    suspend fun deleteAccountPermanently(
+        credentialManager: CredentialManager?,
+        deleteCloudDataFirst: suspend () -> Result<Unit>
+    ): Result<Unit> {
+        val auth = firebaseAuth ?: return Result.failure(IllegalStateException("Firebase Auth उपलब्ध नाही."))
+        val user = auth.currentUser ?: return Result.failure(IllegalStateException("खाते हटवण्यासाठी कृपया प्रथम साइन इन करा."))
+
+        return try {
+            // Step 1: Purge user's Firestore data while token is still valid
+            val cloudResult = deleteCloudDataFirst()
+            if (cloudResult.isFailure) {
+                val err = cloudResult.exceptionOrNull()
+                val explained = AppErrorTracker.explainAndTrack("क्लाउड डेटा हटवणे", err)
+                return Result.failure(Exception(explained))
+            }
+
+            // Step 2: Delete Firebase Auth user account permanently
+            user.delete().await()
+
+            // Step 3: Clear local persisted session and Credential Manager state
+            prefs.edit()
+                .putBoolean(KEY_EXPLICIT_SIGN_OUT, true)
+                .putBoolean(KEY_HAD_SIGNED_IN, false)
+                .commit()
+
+            withContext(NonCancellable) {
+                runCatching { credentialManager?.clearCredentialState(ClearCredentialStateRequest()) }
+                runCatching { auth.signOut() }
+                lastTokenValidationMs = 0L
+                _sessionState.value = AuthSessionState.Unauthenticated(
+                    noticeMessage = "तुमचे खाते आणि सर्व क्लाउड डेटा कायमचा हटवला गेला आहे."
+                )
+            }
+            AppAnalytics.track("account_deleted")
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            val explained = AppErrorTracker.explainAndTrack("खाते हटवणे", e)
+            Result.failure(Exception(explained))
+        }
+    }
+
     fun onInteractiveSignInSucceeded() {
         markSignedInPersisted()
         lastTokenValidationMs = System.currentTimeMillis()
         firebaseAuth?.currentUser?.let { user ->
             _sessionState.value = AuthSessionState.Authenticated(user)
         }
+        AppAnalytics.track("sign_in_success")
     }
 
     fun release() {

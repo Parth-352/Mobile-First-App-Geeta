@@ -38,9 +38,12 @@ import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.MusicOff
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.CleaningServices
+import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.DeleteForever
+import androidx.compose.material.icons.outlined.Gavel
 import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.PrivacyTip
 import androidx.compose.material3.AlertDialog
@@ -73,7 +76,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.core.AppAnalytics
+import com.example.core.AppErrorTracker
 import com.example.data.AmbientMusicStyle
 import com.example.data.GitaVoicePersona
 import com.example.data.UserAudioPreferences
@@ -176,17 +182,23 @@ fun SoundAndSettingsSheet(
     onUpdateDailyReminder: (Boolean, Int, Int) -> Unit,
     onTestReminder: () -> Unit,
     onClearLocalData: () -> Unit,
+    onExportDataBackup: () -> Unit,
     onDeleteCloudData: () -> Unit,
+    onDeleteAccountPermanently: () -> Unit,
     onSignIn: () -> Unit,
     onSignOut: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val recentErrors by AppErrorTracker.recentErrors.collectAsStateWithLifecycle()
+    val analyticsSummary by AppAnalytics.summary.collectAsStateWithLifecycle()
     var notificationDeniedNotice by remember { mutableStateOf(false) }
-    var showPrivacyDialog by remember { mutableStateOf(false) }
+    var activeLegalDoc by remember { mutableStateOf<LegalDocType?>(null) }
+    var showDiagnosticsSheet by remember { mutableStateOf(false) }
     var showClearCacheConfirm by remember { mutableStateOf(false) }
     var showDeleteCloudConfirm by remember { mutableStateOf(false) }
+    var showDeleteAccountConfirm by remember { mutableStateOf(false) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -624,16 +636,62 @@ fun SoundAndSettingsSheet(
                 }
             }
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = { activeLegalDoc = LegalDocType.PRIVACY_POLICY },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("privacy_policy_button")
+                ) {
+                    Icon(Icons.Outlined.PrivacyTip, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("गोपनीयता धोरण", maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = { activeLegalDoc = LegalDocType.TERMS_OF_SERVICE },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("terms_of_service_button")
+                ) {
+                    Icon(Icons.Outlined.Gavel, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("वापर अटी", maxLines = 1)
+                }
+            }
+
             OutlinedButton(
-                onClick = { showPrivacyDialog = true },
+                onClick = onExportDataBackup,
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .testTag("privacy_info_button")
+                    .testTag("export_data_backup_button")
             ) {
-                Icon(Icons.Outlined.PrivacyTip, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("गोपनीयता व आध्यात्मिक मार्गदर्शन माहिती")
+                Text("डेटा बॅकअप एक्सपोर्ट करा (JSON Backup)")
+            }
+
+            OutlinedButton(
+                onClick = { showDiagnosticsSheet = true },
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("diagnostics_log_button")
+            ) {
+                Icon(Icons.Outlined.BugReport, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    if (recentErrors.isNotEmpty()) {
+                        "त्रुटी नोंदी व आकडेवारी (${recentErrors.size})"
+                    } else {
+                        "त्रुटी नोंदी व वापर आकडेवारी (Diagnostics)"
+                    }
+                )
             }
 
             OutlinedButton(
@@ -664,32 +722,47 @@ fun SoundAndSettingsSheet(
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "माझा क्लाउड डेटा कायमचा हटवा",
+                        text = "फक्त क्लाउड डेटा हटवा (Keep Account)",
                         color = MaterialTheme.colorScheme.error
                     )
+                }
+
+                Button(
+                    onClick = { showDeleteAccountConfirm = true },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("delete_account_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.DeleteForever,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text("माझे खाते कायमचे हटवा (Delete Account)")
                 }
             }
         }
     }
 
-    if (showPrivacyDialog) {
-        AlertDialog(
-            onDismissRequest = { showPrivacyDialog = false },
-            title = { Text("गोपनीयता व वापर माहिती") },
-            text = {
-                Text(
-                    text = "• गीता बोध कोणत्याही अनावश्यक परवानग्या (संपर्क, फोटो, लोकेशन) मागत नाही.\n" +
-                        "• Google ने साइन इन केल्यास तुमचे जतन केलेले श्लोक व गीता प्रश्नोत्तरे सुरक्षितपणे क्लाउडवर जतन होतात.\n" +
-                        "• अ‍ॅपमधील सर्व मार्गदर्शन केवळ श्रीमद्भगवद्गीता व धर्मविषयक आध्यात्मिक चिंतनासाठी आहे; ते वैद्यकीय, कायदेशीर किंवा आर्थिक सल्ला नाही.\n" +
-                        "• तुम्ही तुमचा स्थानिक किंवा क्लाउड डेटा केव्हाही या सेटिंग्जमधून हटवू शकता.",
-                    style = MaterialTheme.typography.bodySmall
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { showPrivacyDialog = false }) {
-                    Text("समजले")
-                }
-            }
+    activeLegalDoc?.let { doc ->
+        LegalDocumentSheet(
+            docType = doc,
+            onDismiss = { activeLegalDoc = null }
+        )
+    }
+
+    if (showDiagnosticsSheet) {
+        ErrorDiagnosticsSheet(
+            errors = recentErrors,
+            analyticsSummary = analyticsSummary,
+            onClearErrors = { AppErrorTracker.clearAll() },
+            onDismiss = { showDiagnosticsSheet = false }
         )
     }
 
@@ -727,7 +800,7 @@ fun SoundAndSettingsSheet(
             title = { Text("क्लाउड डेटा कायमचा हटवायचा का?") },
             text = {
                 Text(
-                    text = "तुमच्या खात्यातील सर्व जतन केलेले श्लोक, मनन नोंदी आणि गीता प्रश्नोत्तरे क्लाउडवरून कायमची हटवली जातील. ही कृती परत आणता येणार नाही.",
+                    text = "तुमच्या खात्यातील सर्व जतन केलेले श्लोक, मनन नोंदी आणि गीता प्रश्नोत्तरे क्लाउडवरून कायमची हटवली जातील. तुमचे खाते सुरू राहील.",
                     style = MaterialTheme.typography.bodySmall
                 )
             },
@@ -739,11 +812,41 @@ fun SoundAndSettingsSheet(
                         onDeleteCloudData()
                     }
                 ) {
-                    Text("कायमचा हटवा")
+                    Text("डेटा हटवा")
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showDeleteCloudConfirm = false }) {
+                    Text("रद्द करा")
+                }
+            }
+        )
+    }
+
+    if (showDeleteAccountConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteAccountConfirm = false },
+            title = { Text("खाते कायमचे हटवायचे का? (Delete Account)") },
+            text = {
+                Text(
+                    text = "तुमचे गीता बोध खाते, सर्व जतन श्लोक, मनन नोंदी, गीता प्रश्नोत्तरे आणि प्रायोजक विनंत्या क्लाउड व डिव्हाइसवरून कायमच्या हटवल्या जातील. ही कृती परत आणता येणार नाही.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    onClick = {
+                        showDeleteAccountConfirm = false
+                        onDeleteAccountPermanently()
+                    },
+                    modifier = Modifier.testTag("confirm_delete_account_button")
+                ) {
+                    Text("खाते कायमचे हटवा")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteAccountConfirm = false }) {
                     Text("रद्द करा")
                 }
             }

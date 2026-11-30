@@ -14,7 +14,19 @@
     <string name="auth_welcome_title">गीता बोध</string>
     <string name="auth_welcome_subtitle">दररोज एक श्लोक — संस्कृत उच्चारण, मधुर मराठी अर्थ, बोधकथा आणि दैनंदिन जीवनातील उदाहरणे.</string>
     <string name="auth_sign_in_google">Google ने साइन इन करा</string>
+    <string name="auth_sign_in_phone">मोबाईल नंबरने साइन इन करा (OTP)</string>
+    <string name="auth_send_otp">OTP पाठवा</string>
+    <string name="auth_verify_otp">OTP पडताळा व साइन इन करा</string>
     <string name="auth_sign_out">साइन आउट</string>
+    <string name="basic_concepts_heading">मूलभूत गीता तत्त्वे</string>
+
+    <!-- Offline Blocking Overlay -->
+    <string name="offline_overlay_title">इंटरनेट कनेक्शन आवश्यक आहे</string>
+    <string name="offline_overlay_subtitle_en">Connect to Internet</string>
+    <string name="offline_overlay_message">गीता बोध वापरण्यासाठी कृपया Wi-Fi किंवा Mobile Data सुरू करा.\nPlease connect to the internet to continue using Gita Bodh.</string>
+    <string name="offline_overlay_retry">पुन्हा तपासा • Try Again</string>
+    <string name="offline_overlay_settings">इंटरनेट सेटिंग्ज • Network Settings</string>
+    <string name="cd_offline_wifi_icon">इंटरनेट कनेक्शन बंद आहे</string>
 
     <!-- Audio & Ambient Music -->
     <string name="ambient_music_title">शास्त्रीय पार्श्वसंगीत</string>

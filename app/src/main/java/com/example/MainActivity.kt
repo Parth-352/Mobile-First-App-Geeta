@@ -1,9 +1,13 @@
 package com.example
 
+import android.Manifest
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -99,24 +103,32 @@ import com.example.ads.AdMobManager
 import com.example.audio.IndianClassicalAmbientEngine
 import com.example.auth.AuthSessionManager
 import com.example.auth.AuthSessionState
+import com.example.core.AppAnalytics
+import com.example.core.AppErrorTracker
 import com.example.data.NarrationStage
+import com.example.data.NetworkMonitor
 import com.example.data.PartnerPlacementType
+import com.example.data.PreferencesRepository
 import com.example.data.ShlokaContent
 import com.example.data.configureAppCheck
 import com.example.notifications.DailySadhanaReminderScheduler
 import com.example.ui.components.AmbientMusicPill
+import com.example.ui.components.OfflineBlockingOverlay
 import com.example.ui.components.ShlokaQuoteShareSheet
 import com.example.ui.components.SoundAndSettingsSheet
 import com.example.ui.screens.AskGitaScreen
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.OnboardingScreen
 import com.example.ui.screens.PartnerPortalScreen
 import com.example.ui.screens.SavedBookmarksScreen
 import com.example.ui.screens.ShlokaDetailScreen
+import com.example.ui.screens.ShlokaNotFoundScreen
 import com.example.data.VoicePlaybackStatus
 import com.example.ui.theme.GitaBodhTheme
 import com.example.viewmodel.DataUiState
 import com.example.viewmodel.GitaViewModel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private enum class MainTab(
@@ -144,6 +156,11 @@ class MainActivity : ComponentActivity() {
         // STEP 1 (MANDATORY): Configure Firebase App Check with launch intent BEFORE UI/ViewModels
         configureAppCheck(this, intent)
 
+        // Initialize crash/error diagnostics tracker & lightweight product analytics
+        AppErrorTracker.init(applicationContext)
+        AppAnalytics.init(applicationContext)
+        AppAnalytics.track("app_opened")
+
         enableEdgeToEdge()
 
         pendingDeepLinkShlokaId = intent?.getStringExtra(DailySadhanaReminderScheduler.EXTRA_OPEN_DAILY_SHLOKA)
@@ -152,7 +169,6 @@ class MainActivity : ComponentActivity() {
         ambientEngine = IndianClassicalAmbientEngine()
         adMobManager = AdMobManager(applicationContext)
         authSessionManager = AuthSessionManager(applicationContext)
-        runCatching { adMobManager.initializeWithConsent(this) }
 
         setContent {
             GitaBodhRoot(
@@ -164,6 +180,13 @@ class MainActivity : ComponentActivity() {
                 onConsumeDeepLink = { pendingDeepLinkShlokaId = null }
             )
         }
+
+        // Defer AdMob UMP + SDK init off the first cold-start frame (after startup notification prompt)
+        window.decorView.postDelayed({
+            if (!isFinishing && !isDestroyed && NetworkMonitor.getInstance(applicationContext).isCurrentlyOnline()) {
+                runCatching { adMobManager.initializeWithConsent(this) }
+            }
+        }, 1_800L)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -197,8 +220,68 @@ private fun GitaBodhRoot(
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(activity) { runCatching { CredentialManager.create(activity) }.getOrNull() }
+    val networkMonitor = remember(activity) { NetworkMonitor.getInstance(activity.applicationContext) }
+    val preferencesRepository = remember(activity) { PreferencesRepository(activity.applicationContext) }
+    val rootPreferences by preferencesRepository.preferencesFlow.collectAsStateWithLifecycle(initialValue = null)
+    val isOnline by networkMonitor.isOnline.collectAsStateWithLifecycle()
     val sessionState by authSessionManager.sessionState.collectAsStateWithLifecycle()
     var skippedAuthForSession by rememberSaveable { mutableStateOf(false) }
+    var startupPermissionPromptDispatched by rememberSaveable { mutableStateOf(false) }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        scope.launch {
+            preferencesRepository.markInitialPermissionsPrompted()
+            if (granted) {
+                val hour = rootPreferences?.reminderHour ?: 7
+                val minute = rootPreferences?.reminderMinute ?: 0
+                preferencesRepository.setDailyReminder(enabled = true, hour = hour, minute = minute)
+                DailySadhanaReminderScheduler.scheduleDailyReminder(activity.applicationContext, hour, minute)
+            }
+        }
+    }
+
+    // Automatically request Notifications permission on first install launch so daily reminders work out of the box
+    LaunchedEffect(rootPreferences, isOnline) {
+        val prefs = rootPreferences ?: return@LaunchedEffect
+        if (!prefs.initialPermissionsPrompted && !startupPermissionPromptDispatched && isOnline) {
+            startupPermissionPromptDispatched = true
+            delay(350L)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                !DailySadhanaReminderScheduler.hasNotificationPermission(activity)
+            ) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                preferencesRepository.markInitialPermissionsPrompted()
+                if (!prefs.reminderEnabled) {
+                    preferencesRepository.setDailyReminder(enabled = true, hour = prefs.reminderHour, minute = prefs.reminderMinute)
+                }
+                DailySadhanaReminderScheduler.scheduleDailyReminder(
+                    activity.applicationContext,
+                    prefs.reminderHour,
+                    prefs.reminderMinute
+                )
+            }
+        }
+    }
+
+    // Pause/resume ambient audio and re-initialize online services when connectivity changes
+    LaunchedEffect(isOnline) {
+        if (isOnline) {
+            if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                ambientEngine.onAppForeground()
+            }
+            runCatching { adMobManager.initializeWithConsent(activity) }
+            authSessionManager.restoreOrValidateSession(
+                activityContext = activity,
+                credentialManager = credentialManager,
+                forceCheck = false
+            )
+        } else {
+            ambientEngine.onAppBackground()
+        }
+    }
 
     // Cold-start persistent session validation / silent Credential Manager restore
     LaunchedEffect(authSessionManager, credentialManager) {
@@ -209,11 +292,16 @@ private fun GitaBodhRoot(
         )
     }
 
-    DisposableEffect(lifecycleOwner, ambientEngine, authSessionManager, credentialManager) {
+    DisposableEffect(lifecycleOwner, ambientEngine, authSessionManager, credentialManager, networkMonitor) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> {
-                    ambientEngine.onAppForeground()
+                    val onlineNow = networkMonitor.refresh()
+                    if (onlineNow) {
+                        ambientEngine.onAppForeground()
+                    } else {
+                        ambientEngine.onAppBackground()
+                    }
                     scope.launch {
                         authSessionManager.restoreOrValidateSession(
                             activityContext = activity,
@@ -221,6 +309,9 @@ private fun GitaBodhRoot(
                             forceCheck = false
                         )
                     }
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    networkMonitor.refresh()
                 }
                 Lifecycle.Event.ON_STOP -> ambientEngine.onAppBackground()
                 else -> Unit
@@ -236,7 +327,44 @@ private fun GitaBodhRoot(
         }
     }
 
-    when (val state = sessionState) {
+    Box(modifier = Modifier.fillMaxSize()) {
+        val currentRootPrefs = rootPreferences
+        if (currentRootPrefs != null && !currentRootPrefs.onboardingCompleted) {
+            GitaBodhTheme(darkTheme = currentRootPrefs.darkSandhyaTheme) {
+                Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    OnboardingScreen(
+                        initialAmbientEnabled = currentRootPrefs.ambientMusicEnabled,
+                        initialReminderEnabled = true,
+                        onComplete = { ambientOn, reminderOn ->
+                            scope.launch {
+                                preferencesRepository.setAmbientMusicEnabled(ambientOn)
+                                preferencesRepository.setOnboardingCompleted(true)
+                                if (reminderOn && DailySadhanaReminderScheduler.hasNotificationPermission(activity)) {
+                                    preferencesRepository.setDailyReminder(
+                                        enabled = true,
+                                        hour = currentRootPrefs.reminderHour,
+                                        minute = currentRootPrefs.reminderMinute
+                                    )
+                                    DailySadhanaReminderScheduler.scheduleDailyReminder(
+                                        activity.applicationContext,
+                                        currentRootPrefs.reminderHour,
+                                        currentRootPrefs.reminderMinute
+                                    )
+                                } else if (!reminderOn) {
+                                    preferencesRepository.setDailyReminder(
+                                        enabled = false,
+                                        hour = currentRootPrefs.reminderHour,
+                                        minute = currentRootPrefs.reminderMinute
+                                    )
+                                    DailySadhanaReminderScheduler.cancelDailyReminder(activity.applicationContext)
+                                }
+                                AppAnalytics.track("onboarding_completed")
+                            }
+                        }
+                    )
+                }
+            }
+        } else when (val state = sessionState) {
         is AuthSessionState.Restoring -> {
             GitaBodhTheme(darkTheme = false) {
                 Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -304,6 +432,9 @@ private fun GitaBodhRoot(
                                 authSessionManager.signOutExplicitly(credentialManager)
                                 skippedAuthForSession = false
                             }
+                        },
+                        onDeleteAccountPermanently = {
+                            viewModel.clearLocalAppData()
                         }
                     )
                 }
@@ -312,7 +443,10 @@ private fun GitaBodhRoot(
 
         is AuthSessionState.Authenticated -> {
             val uid = state.user.uid
-            val userEmail = state.user.email
+            val accountLabel = state.user.email?.takeIf { it.isNotBlank() }
+                ?: state.user.phoneNumber?.takeIf { it.isNotBlank() }
+                ?: state.user.displayName?.takeIf { it.isNotBlank() }
+                ?: "गीता साधक"
             key(uid) {
                 val viewModel: GitaViewModel = viewModel(
                     key = uid,
@@ -326,7 +460,7 @@ private fun GitaBodhRoot(
                 GitaBodhApp(
                     activity = activity,
                     isSignedIn = true,
-                    userEmail = userEmail,
+                    userEmail = accountLabel,
                     viewModel = viewModel,
                     deepLinkShlokaId = deepLinkShlokaId,
                     onConsumeDeepLink = onConsumeDeepLink,
@@ -336,9 +470,34 @@ private fun GitaBodhRoot(
                             authSessionManager.signOutExplicitly(credentialManager)
                             skippedAuthForSession = false
                         }
+                    },
+                    onDeleteAccountPermanently = {
+                        scope.launch {
+                            viewModel.stopVoiceNarration()
+                            val result = authSessionManager.deleteAccountPermanently(
+                                credentialManager = credentialManager,
+                                deleteCloudDataFirst = { viewModel.purgeAllCloudDataForAccountDeletion() }
+                            )
+                            result.onSuccess {
+                                skippedAuthForSession = false
+                            }.onFailure { err ->
+                                viewModel.showUserMessage(
+                                    err.message ?: "खाते हटवताना त्रुटी आली. कृपया पुन्हा साइन इन करून प्रयत्न करा."
+                                )
+                            }
+                        }
                     }
                 )
             }
+        }
+        }
+
+        // Full-screen blocking overlay when device is offline (covers Splash, Auth, and App screens)
+        GitaBodhTheme(darkTheme = rootPreferences?.darkSandhyaTheme ?: false) {
+            OfflineBlockingOverlay(
+                visible = !isOnline,
+                onRetryCheck = { networkMonitor.refresh() }
+            )
         }
     }
 }
@@ -353,9 +512,11 @@ private fun GitaBodhApp(
     deepLinkShlokaId: String?,
     onConsumeDeepLink: () -> Unit,
     onRequestSignIn: () -> Unit,
-    onSignOut: () -> Unit
+    onSignOut: () -> Unit,
+    onDeleteAccountPermanently: () -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
     val bookmarksState by viewModel.bookmarksState.collectAsStateWithLifecycle()
     val questionsState by viewModel.questionsState.collectAsStateWithLifecycle()
@@ -391,9 +552,17 @@ private fun GitaBodhApp(
         }
     }
 
+    // Immediately halt voice playback whenever the device disconnects from the internet
+    LaunchedEffect(isOnline) {
+        if (!isOnline) {
+            viewModel.stopVoiceNarration()
+        }
+    }
+
     GitaBodhTheme(darkTheme = preferences.darkSandhyaTheme) {
         val activeShloka = openedShlokaId?.let { viewModel.getShlokaById(it) }
-        val isPlayerOpen = activeShloka != null
+        val isNotFoundOpen = openedShlokaId != null && activeShloka == null
+        val isPlayerOpen = activeShloka != null || isNotFoundOpen
         val bookmarksList = (bookmarksState as? DataUiState.Success)?.data.orEmpty()
         val approvedPartners = (approvedPartnersState as? DataUiState.Success)?.data.orEmpty()
         val mergedCompletedIds = remember(preferences.completedShlokaIds, bookmarksList) {
@@ -408,6 +577,7 @@ private fun GitaBodhApp(
                 openedShlokaId = null
             }
             currentTab = tab
+            AppAnalytics.track("tab_viewed", tab.name)
         }
 
         fun onCenterAudioPlayerClick() {
@@ -497,7 +667,7 @@ private fun GitaBodhApp(
                 bottomBar = {
                     if (!useNavRail) {
                         Column {
-                            if (!isPlayerOpen) {
+                            if (!isPlayerOpen && isOnline) {
                                 AdMobAdaptiveBanner()
                             }
                             NavigationBar(
@@ -647,6 +817,14 @@ private fun GitaBodhApp(
                                 embeddedInScaffold = true
                             )
                         }
+                    } else if (isNotFoundOpen) {
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            ShlokaNotFoundScreen(
+                                requestedId = openedShlokaId.orEmpty(),
+                                onGoHome = { openedShlokaId = null },
+                                onOpenDailyShloka = { openedShlokaId = "ch2_v47" }
+                            )
+                        }
                     } else {
                         Column(
                             modifier = Modifier.fillMaxSize(),
@@ -750,7 +928,7 @@ private fun GitaBodhApp(
                                     )
                                 }
                             }
-                            if (useNavRail) {
+                            if (useNavRail && isOnline) {
                                 AdMobAdaptiveBanner()
                             }
                         }
@@ -772,7 +950,28 @@ private fun GitaBodhApp(
                 onUpdateDailyReminder = viewModel::updateDailyReminder,
                 onTestReminder = viewModel::sendTestReminderNotification,
                 onClearLocalData = viewModel::clearLocalAppData,
+                onExportDataBackup = {
+                    val backupJson = viewModel.buildUserBackupJson()
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "application/json"
+                        putExtra(Intent.EXTRA_SUBJECT, "Gita Bodh Backup (JSON)")
+                        putExtra(Intent.EXTRA_TEXT, backupJson)
+                    }
+                    runCatching {
+                        activity.startActivity(
+                            Intent.createChooser(shareIntent, "गीता बोध डेटा बॅकअप सेव्ह / शेअर करा")
+                        )
+                    }.onFailure { err ->
+                        viewModel.showUserMessage(
+                            AppErrorTracker.explainAndTrack("डेटा बॅकअप शेअर", err)
+                        )
+                    }
+                },
                 onDeleteCloudData = viewModel::deleteMyCloudData,
+                onDeleteAccountPermanently = {
+                    showSoundSettings = false
+                    onDeleteAccountPermanently()
+                },
                 onSignIn = {
                     showSoundSettings = false
                     onRequestSignIn()

@@ -10,6 +10,10 @@ import com.example.ads.AdConfig
 import com.example.ads.AdMobManager
 import com.example.audio.GitaStoryVoiceEngine
 import com.example.audio.IndianClassicalAmbientEngine
+import com.example.audio.OfflineVoiceFallbackException
+import com.example.core.AppAnalytics
+import com.example.core.AppErrorTracker
+import com.example.core.ClientRateLimiter
 import com.example.data.AmbientMusicStyle
 import com.example.data.CuratedShlokaCatalog
 import com.example.data.GitaAiRepository
@@ -17,6 +21,7 @@ import com.example.data.GitaFirestoreRepository
 import com.example.data.GitaQuestionRecord
 import com.example.data.GitaVoicePersona
 import com.example.data.NarrationStage
+import com.example.data.NetworkMonitor
 import com.example.data.PartnerAiCheckResult
 import com.example.data.PartnerCategory
 import com.example.data.PartnerPlacementType
@@ -101,7 +106,13 @@ class GitaViewModel(
 
     companion object {
         private const val TAG = "GitaViewModel"
+        private const val FAST_AD_WAIT_TIMEOUT_MS = 900L
+        private const val OFFLINE_SHLOKA_MSG =
+            "इंटरनेट बंद आहे — हा नवीन श्लोक पहिल्यांदा लोड करण्यासाठी नेटवर्क आवश्यक आहे. हिरवे ऑफलाइन श्लोक व मूलभूत गीता तत्त्वे आत्ताच ऐकता येतील."
     }
+
+    private val networkMonitor = NetworkMonitor.getInstance(appContext)
+    val isOnline: StateFlow<Boolean> = networkMonitor.isOnline
 
     private val _uiState = MutableStateFlow(GitaUiState())
     val uiState: StateFlow<GitaUiState> = _uiState.asStateFlow()
@@ -124,7 +135,7 @@ class GitaViewModel(
             .catch { error ->
                 val fsErr = unwrapFirestoreException(error)
                 if (fsErr == null && error is CancellationException) throw error
-                emit(DataUiState.Error((fsErr ?: error).message ?: "जतन केलेले श्लोक लोड करता आले नाहीत."))
+                emit(DataUiState.Error(AppErrorTracker.explainAndTrack("जतन श्लोक लोड करणे", fsErr ?: error)))
             }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), DataUiState.Loading)
     } else {
@@ -139,7 +150,7 @@ class GitaViewModel(
             .catch { error ->
                 val fsErr = unwrapFirestoreException(error)
                 if (fsErr == null && error is CancellationException) throw error
-                emit(DataUiState.Error((fsErr ?: error).message ?: "गीता प्रश्नोत्तरे लोड करता आली नाहीत."))
+                emit(DataUiState.Error(AppErrorTracker.explainAndTrack("गीता प्रश्नोत्तरे लोड करणे", fsErr ?: error)))
             }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), DataUiState.Loading)
     } else {
@@ -154,7 +165,7 @@ class GitaViewModel(
             .catch { error ->
                 val fsErr = unwrapFirestoreException(error)
                 if (fsErr == null && error is CancellationException) throw error
-                emit(DataUiState.Error((fsErr ?: error).message ?: "प्रायोजक सेवा लोड करता आल्या नाहीत."))
+                emit(DataUiState.Error(AppErrorTracker.explainAndTrack("प्रायोजक सेवा लोड करणे", fsErr ?: error)))
             }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), DataUiState.Loading)
     } else {
@@ -167,7 +178,7 @@ class GitaViewModel(
             .catch { error ->
                 val fsErr = unwrapFirestoreException(error)
                 if (fsErr == null && error is CancellationException) throw error
-                emit(DataUiState.Error((fsErr ?: error).message ?: "तुमच्या विनंत्या लोड करता आल्या नाहीत."))
+                emit(DataUiState.Error(AppErrorTracker.explainAndTrack("तुमच्या विनंत्या लोड करणे", fsErr ?: error)))
             }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), DataUiState.Loading)
     } else {
@@ -180,7 +191,7 @@ class GitaViewModel(
             .catch { error ->
                 val fsErr = unwrapFirestoreException(error)
                 if (fsErr == null && error is CancellationException) throw error
-                emit(DataUiState.Error((fsErr ?: error).message ?: "तपासणी रांग लोड करता आली नाही."))
+                emit(DataUiState.Error(AppErrorTracker.explainAndTrack("तपासणी रांग लोड करणे", fsErr ?: error)))
             }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), DataUiState.Loading)
     } else {
@@ -319,6 +330,20 @@ class GitaViewModel(
                     }
                 }
         }
+        // Silently pre-warm Stage 1 audio of the daily hero shloka once settled online so 1st tap is instant
+        viewModelScope.launch {
+            delay(1_200L)
+            if (networkMonitor.isCurrentlyOnline()) {
+                val daily = CuratedShlokaCatalog.curatedShlokas.firstOrNull() ?: return@launch
+                runCatching {
+                    voiceEngine.prepareStageAudio(
+                        shloka = daily,
+                        stage = NarrationStage.SANSKRIT,
+                        persona = preferences.value.voicePersona
+                    )
+                }
+            }
+        }
     }
 
     private fun unwrapFirestoreException(error: Throwable): FirebaseFirestoreException? =
@@ -368,6 +393,8 @@ class GitaViewModel(
             }.take(14)
 
             if (missingVerses.isEmpty()) return@launch
+            // Skip remote batch previews immediately when offline so chapter list never stalls
+            if (!networkMonitor.isCurrentlyOnline()) return@launch
 
             val batchKey = "ch${chapter}_${missingVerses.first()}_${missingVerses.last()}"
             if (!inFlightPreviewBatches.add(batchKey)) return@launch
@@ -422,10 +449,31 @@ class GitaViewModel(
                     return@async Result.success(fromRoom)
                 }
 
+                // Fail fast in 0ms when offline so user isn't stuck waiting on AI timeout
+                if (!networkMonitor.isCurrentlyOnline()) {
+                    return@async Result.failure(Exception("इंटरनेट कनेक्शन बंद आहे — श्लोक लोड करण्यासाठी Wi-Fi किंवा Mobile Data सुरू करा. [ERR-NET]"))
+                }
+
+                // Client-side rate limit protection for uncached shloka generation
+                val rateVerdict = ClientRateLimiter.checkAndConsume(
+                    actionKey = "shloka_gen",
+                    maxRequestsInWindow = 10,
+                    windowMs = 60_000L,
+                    minIntervalMs = 1_200L
+                )
+                if (!rateVerdict.allowed) {
+                    return@async Result.failure(
+                        IllegalStateException(
+                            "खूप वेगाने नवीन श्लोक मागवले जात आहेत. कृपया ${rateVerdict.retryAfterSeconds} सेकंदांनी पुन्हा प्रयत्न करा. [ERR-RATE]"
+                        )
+                    )
+                }
+
                 // Slow path: Generate and persist immediately into Room SQLite cache
                 val result = aiRepository.generateShloka(chapter, verse)
                 result.onSuccess { generated ->
                     cacheRepository.saveShloka(generated)
+                    AppAnalytics.track("shloka_generated", generated.id)
                     _uiState.update { state ->
                         state.copy(generatedShlokas = state.generatedShlokas + (generated.id to generated))
                     }
@@ -458,11 +506,12 @@ class GitaViewModel(
                 onReady(generated.id)
                 prefetchNextShlokaAndAudio(chapter, verse)
             }.onFailure { err ->
+                val explained = AppErrorTracker.explainAndTrack("श्लोक लोड ($chapter.$verse)", err)
                 _uiState.update {
                     it.copy(
                         isGeneratingShloka = false,
                         loadingShlokaId = null,
-                        shlokaGenError = err.message ?: "श्लोक लोड करता आला नाही."
+                        shlokaGenError = explained
                     )
                 }
             }
@@ -487,11 +536,12 @@ class GitaViewModel(
         val alreadyReady = getShlokaById(targetId)
 
         if (!autoPlaySanskrit) {
-            // Opening player without immediately starting audio: open swiftly and require ad when Play is tapped.
+            // Opening player without immediately starting audio: open swiftly and silently pre-warm Stage 1 audio.
             adClearedShlokaId = null
             if (alreadyReady != null) {
                 recordOpenedShlokaForResume(alreadyReady)
                 onOpenPlayer(alreadyReady.id)
+                prewarmStageAudioIfOnline(alreadyReady, NarrationStage.SANSKRIT)
                 prefetchNextShlokaAndAudio(chapter, verse)
                 return
             }
@@ -505,13 +555,15 @@ class GitaViewModel(
                     _uiState.update { it.copy(isGeneratingShloka = false, loadingShlokaId = null) }
                     recordOpenedShlokaForResume(shloka)
                     onOpenPlayer(shloka.id)
+                    prewarmStageAudioIfOnline(shloka, NarrationStage.SANSKRIT)
                     prefetchNextShlokaAndAudio(chapter, verse)
                 }.onFailure { err ->
+                    val explained = AppErrorTracker.explainAndTrack("श्लोक लोड ($chapter.$verse)", err)
                     _uiState.update {
                         it.copy(
                             isGeneratingShloka = false,
                             loadingShlokaId = null,
-                            shlokaGenError = err.message ?: "श्लोक लोड करता आला नाही."
+                            shlokaGenError = explained
                         )
                     }
                 }
@@ -519,21 +571,24 @@ class GitaViewModel(
             return
         }
 
-        // Direct listen flow (autoPlaySanskrit == true): always show pre-listen ad before audio starts,
-        // while silently fetching shloka content & preparing voice audio in parallel.
-        if (isPreListenAdInProgress) return
-        isPreListenAdInProgress = true
-
+        // Direct listen flow (autoPlaySanskrit == true):
+        // Offline -> 0ms instant open + play! Online -> show preloaded ad (max 900ms wait) while audio pre-warms.
+        val onlineNow = networkMonitor.isCurrentlyOnline()
         if (alreadyReady != null) {
             recordOpenedShlokaForResume(alreadyReady)
-            val persona = preferences.value.voicePersona
-            viewModelScope.launch {
-                voiceEngine.prepareStageAudio(alreadyReady, NarrationStage.SANSKRIT, persona)
+            if (!onlineNow) {
+                adClearedShlokaId = alreadyReady.id
+                onOpenPlayer(alreadyReady.id)
+                playShlokaStage(alreadyReady, NarrationStage.SANSKRIT)
+                return
             }
+            if (isPreListenAdInProgress) return
+            isPreListenAdInProgress = true
+            prewarmStageAudioIfOnline(alreadyReady, NarrationStage.SANSKRIT)
             adMobManager.interstitialAdHelper.loadAndShowAd(
                 activity = activity,
                 ignoreCooldown = true,
-                waitTimeoutMs = 5_000L,
+                waitTimeoutMs = FAST_AD_WAIT_TIMEOUT_MS,
                 onAdShowing = { ambientEngine.setAdMuted(true) },
                 onAdCompleted = {
                     ambientEngine.setAdMuted(false)
@@ -547,6 +602,27 @@ class GitaViewModel(
             return
         }
 
+        if (!onlineNow) {
+            // Check Room cache quickly before failing offline
+            viewModelScope.launch {
+                val result = fetchOrLoadShlokaDeferred(chapter, verse).await()
+                result.onSuccess { shloka ->
+                    recordOpenedShlokaForResume(shloka)
+                    adClearedShlokaId = shloka.id
+                    onOpenPlayer(shloka.id)
+                    playShlokaStage(shloka, NarrationStage.SANSKRIT)
+                }.onFailure { err ->
+                    _uiState.update {
+                        it.copy(shlokaGenError = err.message ?: OFFLINE_SHLOKA_MSG)
+                    }
+                }
+            }
+            return
+        }
+
+        if (isPreListenAdInProgress) return
+        isPreListenAdInProgress = true
+
         _uiState.update {
             it.copy(isGeneratingShloka = true, loadingShlokaId = targetId, shlokaGenError = null)
         }
@@ -555,7 +631,7 @@ class GitaViewModel(
         adMobManager.interstitialAdHelper.loadAndShowAd(
             activity = activity,
             ignoreCooldown = true,
-            waitTimeoutMs = 5_000L,
+            waitTimeoutMs = FAST_AD_WAIT_TIMEOUT_MS,
             onAdShowing = { ambientEngine.setAdMuted(true) },
             onAdCompleted = {
                 ambientEngine.setAdMuted(false)
@@ -570,17 +646,26 @@ class GitaViewModel(
                         playShlokaStage(shloka, NarrationStage.SANSKRIT)
                         prefetchNextShlokaAndAudio(chapter, verse)
                     }.onFailure { err ->
+                        val explained = AppErrorTracker.explainAndTrack("श्लोक लोड ($chapter.$verse)", err)
                         _uiState.update {
                             it.copy(
                                 isGeneratingShloka = false,
                                 loadingShlokaId = null,
-                                shlokaGenError = err.message ?: "श्लोक लोड करता आला नाही."
+                                shlokaGenError = explained
                             )
                         }
                     }
                 }
             }
         )
+    }
+
+    private fun prewarmStageAudioIfOnline(shloka: ShlokaContent, stage: NarrationStage) {
+        if (!networkMonitor.isCurrentlyOnline()) return
+        val persona = preferences.value.voicePersona
+        viewModelScope.launch {
+            runCatching { voiceEngine.prepareStageAudio(shloka, stage, persona) }
+        }
     }
 
     private fun recordOpenedShlokaForResume(shloka: ShlokaContent) {
@@ -617,17 +702,22 @@ class GitaViewModel(
         val stage = prefs.lastPlayedStage
         val resumePositionMs = prefs.lastPlayedPositionMs
         val targetId = "ch${chapter}_v${verse}"
+        val onlineNow = networkMonitor.isCurrentlyOnline()
 
         val alreadyReady = getShlokaById(targetId)
         if (alreadyReady != null) {
-            val persona = preferences.value.voicePersona
-            viewModelScope.launch {
-                voiceEngine.prepareStageAudio(alreadyReady, stage, persona)
+            if (!onlineNow) {
+                isPreListenAdInProgress = false
+                adClearedShlokaId = alreadyReady.id
+                onOpenPlayer(alreadyReady.id)
+                playShlokaStage(alreadyReady, stage, startPositionMs = resumePositionMs)
+                return
             }
+            prewarmStageAudioIfOnline(alreadyReady, stage)
             adMobManager.interstitialAdHelper.loadAndShowAd(
                 activity = activity,
                 ignoreCooldown = true,
-                waitTimeoutMs = 5_000L,
+                waitTimeoutMs = FAST_AD_WAIT_TIMEOUT_MS,
                 onAdShowing = { ambientEngine.setAdMuted(true) },
                 onAdCompleted = {
                     ambientEngine.setAdMuted(false)
@@ -641,6 +731,25 @@ class GitaViewModel(
             return
         }
 
+        if (!onlineNow) {
+            isPreListenAdInProgress = false
+            viewModelScope.launch {
+                val result = fetchOrLoadShlokaDeferred(chapter, verse).await()
+                result.onSuccess { shloka ->
+                    adClearedShlokaId = shloka.id
+                    onOpenPlayer(shloka.id)
+                    playShlokaStage(shloka, stage, startPositionMs = resumePositionMs)
+                }.onFailure {
+                    // Fallback gracefully to bundled offline daily shloka if saved verse wasn't cached
+                    val fallback = CuratedShlokaCatalog.curatedShlokas.first()
+                    adClearedShlokaId = fallback.id
+                    onOpenPlayer(fallback.id)
+                    playShlokaStage(fallback, NarrationStage.SANSKRIT)
+                }
+            }
+            return
+        }
+
         _uiState.update {
             it.copy(isGeneratingShloka = true, loadingShlokaId = targetId, shlokaGenError = null)
         }
@@ -648,7 +757,7 @@ class GitaViewModel(
         adMobManager.interstitialAdHelper.loadAndShowAd(
             activity = activity,
             ignoreCooldown = true,
-            waitTimeoutMs = 5_000L,
+            waitTimeoutMs = FAST_AD_WAIT_TIMEOUT_MS,
             onAdShowing = { ambientEngine.setAdMuted(true) },
             onAdCompleted = {
                 ambientEngine.setAdMuted(false)
@@ -662,11 +771,12 @@ class GitaViewModel(
                         playShlokaStage(shloka, stage, startPositionMs = resumePositionMs)
                         prefetchNextShlokaAndAudio(chapter, verse)
                     }.onFailure { err ->
+                        val explained = AppErrorTracker.explainAndTrack("मागील श्लोक सुरू करणे", err)
                         _uiState.update {
                             it.copy(
                                 isGeneratingShloka = false,
                                 loadingShlokaId = null,
-                                snackbarMessage = err.message ?: "मागील श्लोक पुन्हा सुरू करता आला नाही."
+                                snackbarMessage = explained
                             )
                         }
                     }
@@ -677,7 +787,8 @@ class GitaViewModel(
 
     /**
      * Ensures a full-screen interstitial ad is presented silently before shloka audio starts
-     * listening for the current shloka session, while pre-generating the audio in parallel.
+     * listening for the current shloka session (skipped immediately in 0ms when offline),
+     * while pre-generating the audio in parallel.
      */
     fun playShlokaStageWithAd(
         activity: Activity,
@@ -691,7 +802,8 @@ class GitaViewModel(
             startPositionMs == 0 &&
             (currentVoice.status == VoicePlaybackStatus.PLAYING || currentVoice.status == VoicePlaybackStatus.PAUSED)
 
-        if (adClearedShlokaId == shloka.id || isActivePauseResume) {
+        if (adClearedShlokaId == shloka.id || isActivePauseResume || !networkMonitor.isCurrentlyOnline()) {
+            adClearedShlokaId = shloka.id
             playShlokaStage(shloka, stage, startPositionMs)
             return
         }
@@ -699,7 +811,6 @@ class GitaViewModel(
         if (isPreListenAdInProgress) return
         isPreListenAdInProgress = true
 
-        // Show subtle neutral preparing indicator (never mention ads) and pre-prepare audio in parallel
         _uiState.update {
             it.copy(
                 voiceState = VoiceUiState(
@@ -713,15 +824,12 @@ class GitaViewModel(
                 )
             )
         }
-        val persona = preferences.value.voicePersona
-        viewModelScope.launch {
-            voiceEngine.prepareStageAudio(shloka, stage, persona)
-        }
+        prewarmStageAudioIfOnline(shloka, stage)
 
         adMobManager.interstitialAdHelper.loadAndShowAd(
             activity = activity,
             ignoreCooldown = true,
-            waitTimeoutMs = 5_000L,
+            waitTimeoutMs = FAST_AD_WAIT_TIMEOUT_MS,
             onAdShowing = { ambientEngine.setAdMuted(true) },
             onAdCompleted = {
                 ambientEngine.setAdMuted(false)
@@ -734,17 +842,18 @@ class GitaViewModel(
 
     /**
      * Silently preloads the next sequential shloka (verse + 1) and its Stage 1 gentle voice WAV
-     * into local cache in the background after a short delay so foreground requests always get priority.
+     * into local cache in the background when online so transitions feel effortless.
      */
     fun prefetchNextShlokaAndAudio(chapter: Int, currentVerse: Int) {
+        if (!networkMonitor.isCurrentlyOnline()) return
         val chapterInfo = CuratedShlokaCatalog.findChapterInfo(chapter)
         val nextVerse = currentVerse + 1
         if (nextVerse > chapterInfo.totalVerses) return
 
         nextShlokaPrefetchJob?.cancel()
         nextShlokaPrefetchJob = viewModelScope.launch {
-            delay(2_500L)
-            if (_uiState.value.isGeneratingShloka) return@launch
+            delay(2_000L)
+            if (!networkMonitor.isCurrentlyOnline() || _uiState.value.isGeneratingShloka) return@launch
             val nextRes = fetchOrLoadShlokaDeferred(chapter, nextVerse).await()
             nextRes.onSuccess { nextShloka ->
                 voiceEngine.prepareStageAudio(
@@ -819,11 +928,92 @@ class GitaViewModel(
                 )
             }
 
+            val onStageStarted: () -> Unit = {
+                val (posMs, durMs) = voiceEngine.getPositionAndDurationMs()
+                val initialProgress = if (durMs > 0) (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f
+                viewModelScope.launch {
+                    preferencesRepository.recordSadhanaActivity(completedShlokaId = null)
+                    preferencesRepository.savePlaybackResumeState(
+                        chapter = shloka.chapter,
+                        verse = shloka.verse,
+                        stage = stage,
+                        positionMs = posMs,
+                        durationMs = durMs
+                    )
+                }
+                _uiState.update {
+                    it.copy(
+                        voiceState = it.voiceState.copy(
+                            status = VoicePlaybackStatus.PLAYING,
+                            playbackProgress = initialProgress,
+                            positionMs = posMs,
+                            durationMs = durMs
+                        )
+                    )
+                }
+                startProgressTicker()
+            }
+
+            val onStageCompleted: () -> Unit = {
+                stopProgressTicker()
+                ambientEngine.setDucked(false)
+
+                val upcoming = nextStageOf(stage)
+                if (upcoming != null && preferences.value.autoAdvanceStages) {
+                    persistResumeCheckpoint(shloka, upcoming, positionMs = 0, durationMs = 0)
+                    playShlokaStage(shloka, upcoming)
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            voiceState = VoiceUiState(
+                                activeShlokaId = shloka.id,
+                                stage = NarrationStage.IDLE,
+                                status = VoicePlaybackStatus.STOPPED,
+                                playbackProgress = 1f
+                            )
+                        )
+                    }
+                    if (stage == NarrationStage.SEEKH_AND_EXAMPLES) {
+                        onFullShlokaCompleted(shloka)
+                        val chapterInfo = CuratedShlokaCatalog.findChapterInfo(shloka.chapter)
+                        val nextVerse = if (shloka.verse < chapterInfo.totalVerses) shloka.verse + 1 else shloka.verse
+                        viewModelScope.launch {
+                            preferencesRepository.savePlaybackResumeState(
+                                chapter = shloka.chapter,
+                                verse = nextVerse,
+                                stage = NarrationStage.SANSKRIT,
+                                positionMs = 0,
+                                durationMs = 0
+                            )
+                        }
+                    } else if (upcoming != null) {
+                        persistResumeCheckpoint(shloka, upcoming, positionMs = 0, durationMs = 0)
+                    }
+                }
+            }
+
+            val onStageError: (String) -> Unit = { errMsg ->
+                stopProgressTicker()
+                ambientEngine.setDucked(false)
+                val detailed = if (errMsg.contains("[ERR-")) errMsg else "ऑडिओ प्लेबॅक त्रुटी — $errMsg [ERR-AUDIO]"
+                AppErrorTracker.recordSimple("आवाज प्लेबॅक (${shloka.chapter}.${shloka.verse})", "ERR-AUDIO", detailed)
+                _uiState.update {
+                    it.copy(
+                        voiceState = it.voiceState.copy(
+                            status = VoicePlaybackStatus.ERROR,
+                            errorMessage = detailed
+                        ),
+                        snackbarMessage = detailed
+                    )
+                }
+            }
+
+            AppAnalytics.track("voice_play_stage", "${shloka.id}_${stage.name}")
             val audioResult = voiceEngine.prepareStageAudio(shloka, stage, persona)
             audioResult.onSuccess { audioFile ->
-                // Pre-fetch the upcoming stage silently so transitions feel effortless
+                // Pre-fetch the upcoming stage silently when online so transitions feel effortless
                 val nextStage = nextStageOf(stage)
-                if (nextStage != null && preferences.value.autoAdvanceStages) {
+                if (nextStage != null && preferences.value.autoAdvanceStages && networkMonitor.isCurrentlyOnline()) {
                     prefetchJob = viewModelScope.launch {
                         voiceEngine.prepareStageAudio(shloka, nextStage, persona)
                     }
@@ -833,92 +1023,34 @@ class GitaViewModel(
                 voiceEngine.playAudioFile(
                     file = audioFile,
                     startPositionMs = startPositionMs,
-                    onStarted = {
-                        val (posMs, durMs) = voiceEngine.getPositionAndDurationMs()
-                        val initialProgress = if (durMs > 0) (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f
-                        viewModelScope.launch {
-                            preferencesRepository.recordSadhanaActivity(completedShlokaId = null)
-                            preferencesRepository.savePlaybackResumeState(
-                                chapter = shloka.chapter,
-                                verse = shloka.verse,
-                                stage = stage,
-                                positionMs = posMs,
-                                durationMs = durMs
-                            )
-                        }
-                        _uiState.update {
-                            it.copy(
-                                voiceState = it.voiceState.copy(
-                                    status = VoicePlaybackStatus.PLAYING,
-                                    playbackProgress = initialProgress,
-                                    positionMs = posMs,
-                                    durationMs = durMs
-                                )
-                            )
-                        }
-                        startProgressTicker()
-                    },
-                    onCompleted = {
-                        stopProgressTicker()
-                        ambientEngine.setDucked(false)
-
-                        val upcoming = nextStageOf(stage)
-                        if (upcoming != null && preferences.value.autoAdvanceStages) {
-                            persistResumeCheckpoint(shloka, upcoming, positionMs = 0, durationMs = 0)
-                            playShlokaStage(shloka, upcoming)
-                        } else {
-                            _uiState.update {
-                                it.copy(
-                                    voiceState = VoiceUiState(
-                                        activeShlokaId = shloka.id,
-                                        stage = NarrationStage.IDLE,
-                                        status = VoicePlaybackStatus.STOPPED,
-                                        playbackProgress = 1f
-                                    )
-                                )
-                            }
-                            if (stage == NarrationStage.SEEKH_AND_EXAMPLES) {
-                                onFullShlokaCompleted(shloka)
-                                // Advance saved resume pointer to the next verse in this chapter
-                                val chapterInfo = CuratedShlokaCatalog.findChapterInfo(shloka.chapter)
-                                val nextVerse = if (shloka.verse < chapterInfo.totalVerses) shloka.verse + 1 else shloka.verse
-                                viewModelScope.launch {
-                                    preferencesRepository.savePlaybackResumeState(
-                                        chapter = shloka.chapter,
-                                        verse = nextVerse,
-                                        stage = NarrationStage.SANSKRIT,
-                                        positionMs = 0,
-                                        durationMs = 0
-                                    )
-                                }
-                            } else if (upcoming != null) {
-                                persistResumeCheckpoint(shloka, upcoming, positionMs = 0, durationMs = 0)
-                            }
-                        }
-                    },
-                    onError = { errMsg ->
-                        stopProgressTicker()
-                        ambientEngine.setDucked(false)
-                        _uiState.update {
-                            it.copy(
-                                voiceState = it.voiceState.copy(
-                                    status = VoicePlaybackStatus.ERROR,
-                                    errorMessage = errMsg
-                                )
-                            )
-                        }
-                    }
+                    onStarted = onStageStarted,
+                    onCompleted = onStageCompleted,
+                    onError = onStageError
                 )
             }.onFailure { err ->
-                stopProgressTicker()
-                ambientEngine.setDucked(false)
-                _uiState.update {
-                    it.copy(
-                        voiceState = it.voiceState.copy(
-                            status = VoicePlaybackStatus.ERROR,
-                            errorMessage = err.message ?: "मृदू आवाज तयार करताना त्रुटी आली."
-                        )
+                if (err is OfflineVoiceFallbackException) {
+                    // Fallback to on-device Android TextToSpeech if cloud voice hits transient issue
+                    ambientEngine.setDucked(true)
+                    voiceEngine.playStageOfflineTts(
+                        shloka = shloka,
+                        stage = stage,
+                        onStarted = onStageStarted,
+                        onCompleted = onStageCompleted,
+                        onError = onStageError
                     )
+                } else {
+                    stopProgressTicker()
+                    ambientEngine.setDucked(false)
+                    val explained = AppErrorTracker.explainAndTrack("मृदू आवाज तयार करणे (${shloka.chapter}.${shloka.verse})", err)
+                    _uiState.update {
+                        it.copy(
+                            voiceState = it.voiceState.copy(
+                                status = VoicePlaybackStatus.ERROR,
+                                errorMessage = explained
+                            ),
+                            snackbarMessage = explained
+                        )
+                    }
                 }
             }
         }
@@ -954,6 +1086,38 @@ class GitaViewModel(
                 appendLine(record.marathiAnswer)
                 appendLine("शिकवण: ${record.seekhSummary}")
             }
+            val onQaStarted: () -> Unit = {
+                _uiState.update {
+                    it.copy(voiceState = it.voiceState.copy(status = VoicePlaybackStatus.PLAYING))
+                }
+            }
+            val onQaCompleted: () -> Unit = {
+                ambientEngine.setDucked(false)
+                audioClipsCompletedSinceAd++
+                val shouldShowAdNow =
+                    networkMonitor.isCurrentlyOnline() && audioClipsCompletedSinceAd >= AdConfig.AUDIO_CLIPS_PER_INTERSTITIAL
+                if (shouldShowAdNow) {
+                    audioClipsCompletedSinceAd = 0
+                }
+                _uiState.update {
+                    it.copy(
+                        shouldPromptInterstitial = it.shouldPromptInterstitial || shouldShowAdNow,
+                        voiceState = VoiceUiState()
+                    )
+                }
+            }
+            val onQaError: (String) -> Unit = { errMsg ->
+                ambientEngine.setDucked(false)
+                _uiState.update {
+                    it.copy(
+                        voiceState = it.voiceState.copy(
+                            status = VoicePlaybackStatus.ERROR,
+                            errorMessage = errMsg
+                        )
+                    )
+                }
+            }
+
             val audioResult = voiceEngine.prepareCustomMarathiNarration(
                 cacheKey = record.id.ifBlank { record.shlokaRef },
                 sanskritVerse = record.sanskritVerse,
@@ -964,46 +1128,31 @@ class GitaViewModel(
                 ambientEngine.setDucked(true)
                 voiceEngine.playAudioFile(
                     file = audioFile,
-                    onStarted = {
-                        _uiState.update {
-                            it.copy(voiceState = it.voiceState.copy(status = VoicePlaybackStatus.PLAYING))
-                        }
-                    },
-                    onCompleted = {
-                        ambientEngine.setDucked(false)
-                        audioClipsCompletedSinceAd++
-                        val shouldShowAdNow = audioClipsCompletedSinceAd >= AdConfig.AUDIO_CLIPS_PER_INTERSTITIAL
-                        if (shouldShowAdNow) {
-                            audioClipsCompletedSinceAd = 0
-                        }
-                        _uiState.update {
-                            it.copy(
-                                shouldPromptInterstitial = it.shouldPromptInterstitial || shouldShowAdNow,
-                                voiceState = VoiceUiState()
-                            )
-                        }
-                    },
-                    onError = { errMsg ->
-                        ambientEngine.setDucked(false)
-                        _uiState.update {
-                            it.copy(
-                                voiceState = it.voiceState.copy(
-                                    status = VoicePlaybackStatus.ERROR,
-                                    errorMessage = errMsg
-                                )
-                            )
-                        }
-                    }
+                    onStarted = onQaStarted,
+                    onCompleted = onQaCompleted,
+                    onError = onQaError
                 )
             }.onFailure { err ->
-                ambientEngine.setDucked(false)
-                _uiState.update {
-                    it.copy(
-                        voiceState = it.voiceState.copy(
-                            status = VoicePlaybackStatus.ERROR,
-                            errorMessage = err.message ?: "आवाज प्ले करता आला नाही."
-                        )
+                if (err is OfflineVoiceFallbackException) {
+                    ambientEngine.setDucked(true)
+                    voiceEngine.playRawTextOfflineTts(
+                        spokenText = "${record.sanskritVerse}. $combinedMarathi",
+                        onStarted = onQaStarted,
+                        onCompleted = onQaCompleted,
+                        onError = onQaError
                     )
+                } else {
+                    ambientEngine.setDucked(false)
+                    val explained = AppErrorTracker.explainAndTrack("प्रश्नोत्तर आवाज तयार करणे", err)
+                    _uiState.update {
+                        it.copy(
+                            voiceState = it.voiceState.copy(
+                                status = VoicePlaybackStatus.ERROR,
+                                errorMessage = explained
+                            ),
+                            snackbarMessage = explained
+                        )
+                    }
                 }
             }
         }
@@ -1210,7 +1359,7 @@ class GitaViewModel(
                 }
             }.onFailure { err ->
                 _uiState.update {
-                    it.copy(snackbarMessage = err.message ?: "जतन करताना त्रुटी आली.")
+                    it.copy(snackbarMessage = AppErrorTracker.explainAndTrack("श्लोक जतन करणे", err))
                 }
             }
         }
@@ -1227,7 +1376,7 @@ class GitaViewModel(
                 _uiState.update { it.copy(snackbarMessage = "जतन यादीतून काढले.") }
             }.onFailure { err ->
                 _uiState.update {
-                    it.copy(snackbarMessage = err.message ?: "काढताना त्रुटी आली.")
+                    it.copy(snackbarMessage = AppErrorTracker.explainAndTrack("जतन श्लोक काढणे", err))
                 }
             }
         }
@@ -1251,7 +1400,7 @@ class GitaViewModel(
             result.onSuccess {
                 _uiState.update { it.copy(snackbarMessage = "तुमची मनन नोंद जतन झाली.") }
             }.onFailure { err ->
-                _uiState.update { it.copy(snackbarMessage = err.message ?: "नोंद जतन करता आली नाही.") }
+                _uiState.update { it.copy(snackbarMessage = AppErrorTracker.explainAndTrack("मनन नोंद जतन करणे", err)) }
             }
         }
     }
@@ -1283,6 +1432,35 @@ class GitaViewModel(
             return
         }
 
+        if (!networkMonitor.isCurrentlyOnline()) {
+            _uiState.update {
+                it.copy(
+                    askGitaError = "इंटरनेट बंद आहे — गीता प्रश्न विचारण्यासाठी कृपया Wi-Fi किंवा Mobile Data सुरू करा. [ERR-NET]",
+                    askGitaDeclineNotice = null
+                )
+            }
+            return
+        }
+
+        val rateVerdict = ClientRateLimiter.checkAndConsume(
+            actionKey = "ask_gita",
+            maxRequestsInWindow = 5,
+            windowMs = 60_000L,
+            minIntervalMs = 4_000L
+        )
+        if (!rateVerdict.allowed) {
+            val rateMsg = "खूप वेगाने प्रश्न पाठवले जात आहेत — कृपया ${rateVerdict.retryAfterSeconds} सेकंदांनी पुन्हा प्रयत्न करा. [ERR-RATE]"
+            AppErrorTracker.recordSimple("गीता प्रश्न (Rate Limit)", "ERR-RATE", rateMsg)
+            _uiState.update {
+                it.copy(
+                    askGitaError = rateMsg,
+                    askGitaDeclineNotice = null
+                )
+            }
+            return
+        }
+
+        AppAnalytics.track("ask_gita_submitted")
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -1340,18 +1518,20 @@ class GitaViewModel(
                         )
                     }
                 }.onFailure { err ->
+                    val explained = AppErrorTracker.explainAndTrack("गीता प्रश्नोत्तर जतन करणे", err)
                     _uiState.update {
                         it.copy(
                             isAskingGita = false,
-                            askGitaError = err.message ?: "उत्तर जतन करताना त्रुटी आली."
+                            askGitaError = explained
                         )
                     }
                 }
             }.onFailure { err ->
+                val explained = AppErrorTracker.explainAndTrack("गीता मार्गदर्शन तयार करणे", err)
                 _uiState.update {
                     it.copy(
                         isAskingGita = false,
-                        askGitaError = err.message ?: "मार्गदर्शन तयार करताना त्रुटी आली."
+                        askGitaError = explained
                     )
                 }
             }
@@ -1466,17 +1646,81 @@ class GitaViewModel(
         }
     }
 
+    fun showUserMessage(message: String) {
+        _uiState.update { it.copy(snackbarMessage = message) }
+    }
+
+    /**
+     * Builds a clean JSON backup of the user's saved bookmarks, personal reflection notes,
+     * and Ask Gita Q&A history for personal archival / portability.
+     */
+    fun buildUserBackupJson(): String {
+        val bookmarks = (bookmarksState.value as? DataUiState.Success)?.data.orEmpty()
+        val questions = (questionsState.value as? DataUiState.Success)?.data.orEmpty()
+        val root = org.json.JSONObject().apply {
+            put("app", "Gita Bodh")
+            put("exportedAtMs", System.currentTimeMillis())
+            put("streakDays", preferences.value.effectiveStreakDays)
+            put("completedShlokaCount", preferences.value.completedShlokaIds.size)
+            put(
+                "bookmarks",
+                org.json.JSONArray().apply {
+                    bookmarks.forEach { b ->
+                        put(
+                            org.json.JSONObject().apply {
+                                put("chapter", b.chapter)
+                                put("verse", b.verse)
+                                put("completed", b.completed)
+                                put("sanskritPreview", b.sanskritPreview)
+                                put("marathiSummary", b.marathiSummary)
+                                put("personalNote", b.personalNote)
+                            }
+                        )
+                    }
+                }
+            )
+            put(
+                "askGitaHistory",
+                org.json.JSONArray().apply {
+                    questions.forEach { q ->
+                        put(
+                            org.json.JSONObject().apply {
+                                put("question", q.questionText)
+                                put("shlokaRef", q.shlokaRef)
+                                put("sanskritVerse", q.sanskritVerse)
+                                put("marathiAnswer", q.marathiAnswer)
+                                put("seekhSummary", q.seekhSummary)
+                            }
+                        )
+                    }
+                }
+            )
+        }
+        AppAnalytics.track("data_backup_exported")
+        return root.toString(2)
+    }
+
+    suspend fun purgeAllCloudDataForAccountDeletion(): Result<Unit> {
+        stopVoiceNarration()
+        val cloudRes = if (isAuthenticated) firestoreRepository.deleteAllUserData() else Result.success(Unit)
+        if (cloudRes.isSuccess) {
+            clearLocalAppData()
+        }
+        return cloudRes
+    }
+
     fun deleteMyCloudData() {
         if (!isAuthenticated) return
         stopVoiceNarration()
         viewModelScope.launch {
             firestoreRepository.deleteAllUserData().onSuccess {
+                AppAnalytics.track("cloud_data_deleted")
                 _uiState.update {
-                    it.copy(snackbarMessage = "तुमचे सर्व क्लाउड बुकमार्क्स व प्रश्नोत्तरे हटवली गेली आहेत.")
+                    it.copy(snackbarMessage = "तुमचे सर्व क्लाउड बुकमार्क्स, प्रश्नोत्तरे व विनंत्या हटवल्या गेल्या आहेत.")
                 }
             }.onFailure { err ->
                 _uiState.update {
-                    it.copy(snackbarMessage = err.message ?: "क्लाउड डेटा हटवताना त्रुटी आली.")
+                    it.copy(snackbarMessage = AppErrorTracker.explainAndTrack("क्लाउड डेटा हटवणे", err))
                 }
             }
         }
@@ -1496,6 +1740,24 @@ class GitaViewModel(
             }
             return
         }
+        if (!networkMonitor.isCurrentlyOnline()) {
+            _uiState.update {
+                it.copy(snackbarMessage = "आध्यात्मिक तपासणीसाठी इंटरनेट कनेक्शन आवश्यक आहे. [ERR-NET]")
+            }
+            return
+        }
+        val rateVerdict = ClientRateLimiter.checkAndConsume(
+            actionKey = "partner_ai_check",
+            maxRequestsInWindow = 4,
+            windowMs = 60_000L,
+            minIntervalMs = 5_000L
+        )
+        if (!rateVerdict.allowed) {
+            _uiState.update {
+                it.copy(snackbarMessage = "कृपया ${rateVerdict.retryAfterSeconds} सेकंदांनी पुन्हा तपासणी करा. [ERR-RATE]")
+            }
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isCheckingPartner = true, partnerAiCheck = null) }
             val result = aiRepository.evaluatePartnerAlignment(
@@ -1510,7 +1772,7 @@ class GitaViewModel(
                 _uiState.update {
                     it.copy(
                         isCheckingPartner = false,
-                        snackbarMessage = err.message ?: "आध्यात्मिक तपासणी होऊ शकली नाही."
+                        snackbarMessage = AppErrorTracker.explainAndTrack("प्रायोजक आध्यात्मिक तपासणी", err)
                     )
                 }
             }
@@ -1532,23 +1794,23 @@ class GitaViewModel(
     ) {
         val check = _uiState.value.partnerAiCheck
         if (check == null) {
-            _uiState.update { it.copy(snackbarMessage = "कृपया प्रथम आध्यात्मिक तपासणी करा.") }
+            _uiState.update { it.copy(snackbarMessage = "कृपया प्रथम आध्यात्मिक तपासणी करा. [ERR-VALID]") }
             return
         }
         if (!check.aligned || check.score < 60) {
             _uiState.update {
-                it.copy(snackbarMessage = "कृपया आध्यात्मिक मार्गदर्शक तत्त्वांनुसार मजकूर सुधारा आणि पुन्हा तपासा.")
+                it.copy(snackbarMessage = "कृपया आध्यात्मिक मार्गदर्शक तत्त्वांनुसार मजकूर सुधारा आणि पुन्हा तपासा. [ERR-VALID]")
             }
             return
         }
         val cleanUrl = destinationUrl.trim()
         if (cleanUrl.isNotEmpty() && !cleanUrl.startsWith("https://")) {
-            _uiState.update { it.copy(snackbarMessage = "वेबसाइट लिंक https:// ने सुरू व्हावी.") }
+            _uiState.update { it.copy(snackbarMessage = "वेबसाइट लिंक https:// ने सुरू व्हावी. [ERR-VALID]") }
             return
         }
         if (!isAuthenticated) {
             _uiState.update {
-                it.copy(snackbarMessage = "विनंती क्लाउडवर पाठवण्यासाठी कृपया Google ने साइन इन करा.")
+                it.copy(snackbarMessage = "विनंती क्लाउडवर पाठवण्यासाठी कृपया साइन इन करा. [ERR-AUTH]")
             }
             return
         }
@@ -1565,6 +1827,7 @@ class GitaViewModel(
                 aiCheck = check
             )
             result.onSuccess {
+                AppAnalytics.track("partner_request_submitted")
                 _uiState.update {
                     it.copy(
                         isSubmittingPartner = false,
@@ -1577,7 +1840,7 @@ class GitaViewModel(
                 _uiState.update {
                     it.copy(
                         isSubmittingPartner = false,
-                        snackbarMessage = err.message ?: "विनंती पाठवताना त्रुटी आली."
+                        snackbarMessage = AppErrorTracker.explainAndTrack("प्रायोजक विनंती पाठवणे", err)
                     )
                 }
             }
@@ -1596,7 +1859,7 @@ class GitaViewModel(
                 }
             }.onFailure { err ->
                 _uiState.update {
-                    it.copy(snackbarMessage = err.message ?: "स्थिती बदलताना त्रुटी आली.")
+                    it.copy(snackbarMessage = AppErrorTracker.explainAndTrack("विनंती स्थिती बदलणे", err))
                 }
             }
         }

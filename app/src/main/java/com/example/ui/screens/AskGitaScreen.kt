@@ -201,6 +201,9 @@ fun AskGitaScreen(
                         }
                     }
 
+                    val trimmedLen = questionInput.trim().length
+                    val showMinLenWarning = questionInput.isNotEmpty() && trimmedLen < 3
+
                     OutlinedTextField(
                         value = questionInput,
                         onValueChange = {
@@ -210,6 +213,22 @@ fun AskGitaScreen(
                             }
                         },
                         placeholder = { Text("गीता, धर्म, कर्तव्य किंवा मनःशांतीबद्दल प्रश्न लिहा…") },
+                        isError = showMinLenWarning,
+                        supportingText = {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = if (showMinLenWarning) {
+                                        "किमान ३ अक्षरांचा प्रश्न लिहा"
+                                    } else {
+                                        "स्पष्ट प्रश्न विचारल्यास अचूक श्लोक व मार्गदर्शन मिळते"
+                                    }
+                                )
+                                Text("${questionInput.length}/490")
+                            }
+                        },
                         minLines = 2,
                         maxLines = 4,
                         trailingIcon = {

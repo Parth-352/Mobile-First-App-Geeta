@@ -38,7 +38,9 @@ data class UserAudioPreferences(
     val lastPlayedStageName: String = NarrationStage.SANSKRIT.name,
     val lastPlayedPositionMs: Int = 0,
     val lastPlayedDurationMs: Int = 0,
-    val hasListeningHistory: Boolean = false
+    val hasListeningHistory: Boolean = false,
+    val initialPermissionsPrompted: Boolean = false,
+    val onboardingCompleted: Boolean = false
 ) {
     val isTodaySadhanaDone: Boolean
         get() = lastSadhanaDate == SadhanaDateHelper.todayIsoDate()
@@ -105,6 +107,8 @@ class PreferencesRepository(private val context: Context) {
         val LAST_PLAYED_POS_MS = intPreferencesKey("last_played_pos_ms")
         val LAST_PLAYED_DUR_MS = intPreferencesKey("last_played_dur_ms")
         val HAS_LISTENING_HISTORY = booleanPreferencesKey("has_listening_history")
+        val INITIAL_PERMISSIONS_PROMPTED = booleanPreferencesKey("initial_permissions_prompted")
+        val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
     }
 
     val preferencesFlow: Flow<UserAudioPreferences> = context.gitaDataStore.data
@@ -130,7 +134,9 @@ class PreferencesRepository(private val context: Context) {
                 lastPlayedStageName = prefs[Keys.LAST_PLAYED_STAGE] ?: NarrationStage.SANSKRIT.name,
                 lastPlayedPositionMs = (prefs[Keys.LAST_PLAYED_POS_MS] ?: 0).coerceAtLeast(0),
                 lastPlayedDurationMs = (prefs[Keys.LAST_PLAYED_DUR_MS] ?: 0).coerceAtLeast(0),
-                hasListeningHistory = prefs[Keys.HAS_LISTENING_HISTORY] ?: false
+                hasListeningHistory = prefs[Keys.HAS_LISTENING_HISTORY] ?: false,
+                initialPermissionsPrompted = prefs[Keys.INITIAL_PERMISSIONS_PROMPTED] ?: false,
+                onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false
             )
         }
 
@@ -259,6 +265,18 @@ class PreferencesRepository(private val context: Context) {
             prefs[Keys.LAST_PLAYED_POS_MS] = positionMs.coerceAtLeast(0)
             prefs[Keys.LAST_PLAYED_DUR_MS] = durationMs.coerceAtLeast(0)
             prefs[Keys.HAS_LISTENING_HISTORY] = true
+        }
+    }
+
+    suspend fun markInitialPermissionsPrompted() {
+        context.gitaDataStore.edit { prefs ->
+            prefs[Keys.INITIAL_PERMISSIONS_PROMPTED] = true
+        }
+    }
+
+    suspend fun setOnboardingCompleted(completed: Boolean) {
+        context.gitaDataStore.edit { prefs ->
+            prefs[Keys.ONBOARDING_COMPLETED] = completed
         }
     }
 }

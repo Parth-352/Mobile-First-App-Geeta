@@ -510,6 +510,17 @@ private fun PartnerSubmissionSheet(
     var description by remember { mutableStateOf("") }
     var destinationUrl by remember { mutableStateOf("") }
 
+    val orgTrimmed = orgName.trim()
+    val headlineTrimmed = headline.trim()
+    val descTrimmed = description.trim()
+    val urlTrimmed = destinationUrl.trim()
+
+    val orgError = orgName.isNotEmpty() && orgTrimmed.length < 2
+    val headlineError = headline.isNotEmpty() && headlineTrimmed.length < 5
+    val descError = description.isNotEmpty() && descTrimmed.length < 10
+    val urlError = urlTrimmed.isNotEmpty() && !urlTrimmed.startsWith("https://")
+    val formValid = orgTrimmed.length >= 2 && headlineTrimmed.length >= 5 && descTrimmed.length >= 10 && !urlError
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -539,6 +550,10 @@ private fun PartnerSubmissionSheet(
                 value = orgName,
                 onValueChange = { orgName = it.take(100) },
                 label = { Text("संस्था / ग्रंथालय / ब्रँडचे नाव *") },
+                isError = orgError,
+                supportingText = {
+                    Text(if (orgError) "किमान २ अक्षरे आवश्यक आहेत" else "${orgName.length}/100")
+                },
                 singleLine = true,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -577,6 +592,10 @@ private fun PartnerSubmissionSheet(
                 value = headline,
                 onValueChange = { headline = it.take(140) },
                 label = { Text("थोडक्यात शीर्षक (मराठी/English) *") },
+                isError = headlineError,
+                supportingText = {
+                    Text(if (headlineError) "किमान ५ अक्षरांचे शीर्षक लिहा" else "${headline.length}/140")
+                },
                 singleLine = true,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -587,6 +606,10 @@ private fun PartnerSubmissionSheet(
                 value = description,
                 onValueChange = { description = it.take(600) },
                 label = { Text("सविस्तर सात्त्विक माहिती *") },
+                isError = descError,
+                supportingText = {
+                    Text(if (descError) "किमान १० अक्षरांची माहिती लिहा" else "${description.length}/600")
+                },
                 minLines = 3,
                 maxLines = 5,
                 modifier = Modifier
@@ -598,6 +621,12 @@ private fun PartnerSubmissionSheet(
                 value = destinationUrl,
                 onValueChange = { destinationUrl = it.take(250) },
                 label = { Text("वेबसाइट लिंक (ऐच्छिक, https://...)") },
+                isError = urlError,
+                supportingText = {
+                    if (urlError) {
+                        Text("लिंक https:// ने सुरू होणे आवश्यक आहे")
+                    }
+                },
                 singleLine = true,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -609,7 +638,7 @@ private fun PartnerSubmissionSheet(
             // Step 1: Spiritual Tone Alignment Check
             OutlinedButton(
                 onClick = { onRunAiCheck(orgName, selectedCategory, headline, description) },
-                enabled = !isChecking && !isSubmitting,
+                enabled = !isChecking && !isSubmitting && formValid,
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier
                     .fillMaxWidth()

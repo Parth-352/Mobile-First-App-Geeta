@@ -109,13 +109,13 @@ class GitaAiRepository {
         SafetySetting(HarmCategory.DANGEROUS_CONTENT, HarmBlockThreshold.ONLY_HIGH)
     )
 
-    // Ultra-fast Gemini 3.5 Flash-Lite model prevents 60s timeouts on structured Marathi shloka generation
+    // Ultra-fast Gemini 3.5 Flash-Lite model keeps structured Marathi shloka generation crisp & snappy
     private val shlokaModel by lazy {
         Firebase.ai.generativeModel(
             modelName = FAST_MODEL_NAME,
             generationConfig = generationConfig {
-                temperature = 0.45f
-                maxOutputTokens = 2048
+                temperature = 0.4f
+                maxOutputTokens = 1450
                 responseMimeType = "application/json"
                 responseSchema = shlokaSchema
             },
@@ -123,9 +123,10 @@ class GitaAiRepository {
         )
     }
 
+    // Ultra-fast Gemini 3.5 Flash-Lite slashes Ask Gita latency while preserving strict Dharma guardrails
     private val askGitaModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = MODEL_NAME,
+            modelName = FAST_MODEL_NAME,
             systemInstruction = content {
                 text(
                     """
@@ -140,8 +141,8 @@ class GitaAiRepository {
                 )
             },
             generationConfig = generationConfig {
-                temperature = 0.5f
-                maxOutputTokens = 1400
+                temperature = 0.45f
+                maxOutputTokens = 1050
                 responseMimeType = "application/json"
                 responseSchema = askGitaSchema
             },
@@ -202,32 +203,25 @@ class GitaAiRepository {
             - realLifeExamples: 3 crisp examples (1 sentence per field) for विद्यार्थी जीवन, नोकरी व व्यवसाय, and कुटुंब आणि नातेसंबंध.
         """.trimIndent()
 
-        var lastError: Exception? = null
-        val timeouts = listOf(30_000L, 25_000L)
-        for ((attemptIdx, timeoutMs) in timeouts.withIndex()) {
-            try {
-                val response = withTimeout(timeoutMs) {
-                    shlokaModel.generateContent(prompt)
-                }
-                val jsonText = response.text
-                    ?: return@withContext Result.failure(
-                        IllegalStateException("श्लोक माहिती उपलब्ध झाली नाही. कृपया पुन्हा प्रयत्न करा.")
-                    )
-                val parsed = parseShlokaJson(chapter, verse, chapterInfo, jsonText)
-                return@withContext Result.success(parsed)
-            } catch (e: TimeoutCancellationException) {
-                Log.w(TAG, "Shloka $chapter.$verse attempt ${attemptIdx + 1} timed out (${timeoutMs}ms)")
-                lastError = Exception("श्लोक लोड होण्यास जास्त वेळ लागला. कृपया पुन्हा प्रयत्न करा.")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to generate shloka $chapter.$verse (attempt ${attemptIdx + 1})", e)
-                lastError = Exception(e.localizedMessage ?: "श्लोक तयार करताना त्रुटी आली.")
-                if (attemptIdx == 0) continue
-                break
+        try {
+            val response = withTimeout(22_000L) {
+                shlokaModel.generateContent(prompt)
             }
+            val jsonText = response.text
+                ?: return@withContext Result.failure(
+                    IllegalStateException("श्लोक माहिती उपलब्ध झाली नाही. कृपया पुन्हा प्रयत्न करा.")
+                )
+            val parsed = parseShlokaJson(chapter, verse, chapterInfo, jsonText)
+            Result.success(parsed)
+        } catch (e: TimeoutCancellationException) {
+            Log.w(TAG, "Shloka $chapter.$verse timed out (22s)")
+            Result.failure(Exception("श्लोक लोड होण्यास जास्त वेळ लागला. कृपया नेटवर्क तपासून पुन्हा प्रयत्न करा."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to generate shloka $chapter.$verse", e)
+            Result.failure(Exception(e.localizedMessage ?: "श्लोक तयार करताना त्रुटी आली."))
         }
-        Result.failure(lastError ?: Exception("श्लोक तयार करताना त्रुटी आली."))
     }
 
     private fun parseShlokaJson(
@@ -317,7 +311,7 @@ class GitaAiRepository {
             """.trimIndent()
 
             try {
-                val response = withTimeout(25_000L) {
+                val response = withTimeout(15_000L) {
                     previewModel.generateContent(prompt)
                 }
                 val jsonText = response.text
@@ -356,7 +350,7 @@ class GitaAiRepository {
         """.trimIndent()
 
         try {
-            val response = withTimeout(50_000L) {
+            val response = withTimeout(25_000L) {
                 askGitaModel.generateContent(prompt)
             }
             val jsonText = response.text
