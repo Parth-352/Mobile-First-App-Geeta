@@ -113,6 +113,7 @@ import com.example.data.ShlokaContent
 import com.example.data.configureAppCheck
 import com.example.notifications.DailySadhanaReminderScheduler
 import com.example.ui.components.AmbientMusicPill
+import com.example.ui.components.CreatorAudioStudioSheet
 import com.example.ui.components.OfflineBlockingOverlay
 import com.example.ui.components.ShlokaQuoteShareSheet
 import com.example.ui.components.SoundAndSettingsSheet
@@ -527,6 +528,7 @@ private fun GitaBodhApp(
     var currentTab by rememberSaveable { mutableStateOf(MainTab.HOME) }
     var openedShlokaId by rememberSaveable { mutableStateOf<String?>(null) }
     var showSoundSettings by remember { mutableStateOf(false) }
+    var showAudioStudio by remember { mutableStateOf(false) }
     var sharingShloka by remember { mutableStateOf<ShlokaContent?>(null) }
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -950,6 +952,10 @@ private fun GitaBodhApp(
                 onUpdateDailyReminder = viewModel::updateDailyReminder,
                 onTestReminder = viewModel::sendTestReminderNotification,
                 onClearLocalData = viewModel::clearLocalAppData,
+                onOpenCreatorAudioStudio = {
+                    showSoundSettings = false
+                    showAudioStudio = true
+                },
                 onExportDataBackup = {
                     val backupJson = viewModel.buildUserBackupJson()
                     val shareIntent = Intent(Intent.ACTION_SEND).apply {
@@ -982,6 +988,27 @@ private fun GitaBodhApp(
                     onSignOut()
                 },
                 onDismiss = { showSoundSettings = false }
+            )
+        }
+
+        if (showAudioStudio) {
+            val loadedShlokaCount = remember(uiState.generatedShlokas) {
+                viewModel.getAllLoadedShlokas().size
+            }
+            CreatorAudioStudioSheet(
+                preferences = preferences,
+                loadedShlokaCount = loadedShlokaCount,
+                savedAudioClipsCount = uiState.savedAudioClipsCount,
+                savedAudioTotalBytes = uiState.savedAudioTotalBytes,
+                bulkState = uiState.bulkAudioState,
+                onRefreshSummary = viewModel::refreshSavedAudioSummary,
+                onSaveHostedAudioUrl = viewModel::setHostedAudioBaseUrl,
+                onToggleFreeVoiceOnly = viewModel::setFreeVoiceOnlyMode,
+                onStartBulkGeneration = viewModel::startInAppBulkAudioGeneration,
+                onCancelBulkGeneration = viewModel::cancelInAppBulkAudioGeneration,
+                onExportShlokaCatalogToUri = viewModel::exportShlokaCatalogToUri,
+                onExportAudioZipToUri = viewModel::exportAudioPackZipToUri,
+                onDismiss = { showAudioStudio = false }
             )
         }
 

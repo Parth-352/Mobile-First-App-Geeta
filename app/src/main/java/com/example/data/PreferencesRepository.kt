@@ -40,7 +40,9 @@ data class UserAudioPreferences(
     val lastPlayedDurationMs: Int = 0,
     val hasListeningHistory: Boolean = false,
     val initialPermissionsPrompted: Boolean = false,
-    val onboardingCompleted: Boolean = false
+    val onboardingCompleted: Boolean = false,
+    val hostedAudioBaseUrl: String = "",
+    val freeVoiceOnlyMode: Boolean = false
 ) {
     val isTodaySadhanaDone: Boolean
         get() = lastSadhanaDate == SadhanaDateHelper.todayIsoDate()
@@ -109,6 +111,8 @@ class PreferencesRepository(private val context: Context) {
         val HAS_LISTENING_HISTORY = booleanPreferencesKey("has_listening_history")
         val INITIAL_PERMISSIONS_PROMPTED = booleanPreferencesKey("initial_permissions_prompted")
         val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
+        val HOSTED_AUDIO_BASE_URL = stringPreferencesKey("hosted_audio_base_url")
+        val FREE_VOICE_ONLY_MODE = booleanPreferencesKey("free_voice_only_mode")
     }
 
     val preferencesFlow: Flow<UserAudioPreferences> = context.gitaDataStore.data
@@ -136,7 +140,9 @@ class PreferencesRepository(private val context: Context) {
                 lastPlayedDurationMs = (prefs[Keys.LAST_PLAYED_DUR_MS] ?: 0).coerceAtLeast(0),
                 hasListeningHistory = prefs[Keys.HAS_LISTENING_HISTORY] ?: false,
                 initialPermissionsPrompted = prefs[Keys.INITIAL_PERMISSIONS_PROMPTED] ?: false,
-                onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false
+                onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
+                hostedAudioBaseUrl = prefs[Keys.HOSTED_AUDIO_BASE_URL] ?: "",
+                freeVoiceOnlyMode = prefs[Keys.FREE_VOICE_ONLY_MODE] ?: false
             )
         }
 
@@ -277,6 +283,19 @@ class PreferencesRepository(private val context: Context) {
     suspend fun setOnboardingCompleted(completed: Boolean) {
         context.gitaDataStore.edit { prefs ->
             prefs[Keys.ONBOARDING_COMPLETED] = completed
+        }
+    }
+
+    suspend fun setHostedAudioBaseUrl(url: String) {
+        val cleaned = url.trim().trimEnd('/')
+        context.gitaDataStore.edit { prefs ->
+            prefs[Keys.HOSTED_AUDIO_BASE_URL] = cleaned
+        }
+    }
+
+    suspend fun setFreeVoiceOnlyMode(enabled: Boolean) {
+        context.gitaDataStore.edit { prefs ->
+            prefs[Keys.FREE_VOICE_ONLY_MODE] = enabled
         }
     }
 }

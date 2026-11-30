@@ -2,6 +2,7 @@ package com.example.audio
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.os.Bundle
 import android.os.Handler
@@ -41,6 +42,8 @@ import kotlinx.coroutines.withTimeout
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.RandomAccessFile
+import java.net.HttpURLConnection
+import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
@@ -155,18 +158,48 @@ class GitaStoryVoiceEngine(
     }
 
     /**
-     * Retrieves a cached audio clip instantaneously via Room metadata lookup, deduplicates any
-     * in-flight synthesis for the exact same key, or synthesizes and persists it atomically.
-     * Fails fast in 0ms with [OfflineVoiceFallbackException] if uncached while offline.
+     * Quick non-network check used by Creator Bulk Studio to skip already-saved audio clips.
+     */
+    fun hasStageAudioCachedLocally(
+        shlokaId: String,
+        chapter: Int,
+        verse: Int,
+        stage: NarrationStage,
+        persona: GitaVoicePersona
+    ): Boolean {
+        val slug = CreatorAudioPackExporter.stageSlug(stage)
+        val hostedMp3 = File(persistentAudioDir, "hosted_ch${chapter}_v${verse}_${slug}.mp3")
+        val hostedWav = File(persistentAudioDir, "hosted_ch${chapter}_v${verse}_${slug}.wav")
+        if ((hostedMp3.exists() && hostedMp3.length() > 256L) ||
+            (hostedWav.exists() && hostedWav.length() > 256L)
+        ) {
+            return true
+        }
+        val key = stageCacheKey(shlokaId, stage, persona)
+        val aiWav = File(persistentAudioDir, "$key.wav")
+        return aiWav.exists() && aiWav.length() > 256L
+    }
+
+    /**
+     * Retrieves a cached audio clip instantaneously via local disk / Room lookup, fetches from
+     * the creator's hosted MP3/WAV Audio Library URL if configured (zero AI cost, music-style
+     * playback), honors [freeVoiceOnlyMode] (falling back to 100% free Android on-device TTS),
+     * or synthesizes via Firebase AI Logic TTS and caches it atomically.
      */
     suspend fun prepareStageAudio(
         shloka: ShlokaContent,
         stage: NarrationStage,
-        persona: GitaVoicePersona
+        persona: GitaVoicePersona,
+        hostedAudioBaseUrl: String = "",
+        freeVoiceOnlyMode: Boolean = false
     ): Result<File> {
         val key = stageCacheKey(shloka.id, stage, persona)
+        val slug = CreatorAudioPackExporter.stageSlug(stage)
 
-        // Fast path 1 & 2: Room or disk hit (instant 0ms even when offline)
+        // Fast path 0: Locally cached pre-hosted MP3/WAV from creator's audio library
+        lookupHostedLocalFile(shloka.chapter, shloka.verse, slug)?.let { return Result.success(it) }
+
+        // Fast path 1 & 2: Room or disk hit for AI-generated WAV (instant 0ms)
         lookupCachedAudioFile(
             cacheKey = key,
             shlokaId = shloka.id,
@@ -179,6 +212,28 @@ class GitaStoryVoiceEngine(
         // Fail fast in 0ms when offline so UI can immediately use on-device Android TextToSpeech
         if (!networkMonitor.isCurrentlyOnline()) {
             return Result.failure(OfflineVoiceFallbackException())
+        }
+
+        // Fast path 3: Stream/download ready-made MP3/WAV from configured public CDN (Cloudflare R2 / CDN)
+        val cleanBaseUrl = hostedAudioBaseUrl.trim().trimEnd('/')
+        if (cleanBaseUrl.startsWith("https://", ignoreCase = true)) {
+            val hostedFile = downloadFromHostedLibrary(
+                baseUrl = cleanBaseUrl,
+                shloka = shloka,
+                stage = stage,
+                slug = slug,
+                persona = persona
+            )
+            if (hostedFile != null) {
+                return Result.success(hostedFile)
+            }
+        }
+
+        // Fast path 4: Zero-Cost Voice Mode skips cloud AI TTS and uses 100% free Android on-device TTS
+        if (freeVoiceOnlyMode) {
+            return Result.failure(
+                OfflineVoiceFallbackException("मोफत डिव्हाइस आवाज वापरला जात आहे (Zero Cloud AI Cost).")
+            )
         }
 
         // Deduplicate concurrent pre-warm + foreground play calls for the exact same audio clip
@@ -215,6 +270,89 @@ class GitaStoryVoiceEngine(
             return raced.await()
         }
         return deferred.await()
+    }
+
+    private fun lookupHostedLocalFile(chapter: Int, verse: Int, slug: String): File? {
+        val mp3 = File(persistentAudioDir, "hosted_ch${chapter}_v${verse}_${slug}.mp3")
+        if (mp3.exists() && mp3.length() > 256L) return mp3
+        val wav = File(persistentAudioDir, "hosted_ch${chapter}_v${verse}_${slug}.wav")
+        if (wav.exists() && wav.length() > 256L) return wav
+        return null
+    }
+
+    private suspend fun downloadFromHostedLibrary(
+        baseUrl: String,
+        shloka: ShlokaContent,
+        stage: NarrationStage,
+        slug: String,
+        persona: GitaVoicePersona
+    ): File? = withContext(Dispatchers.IO) {
+        val extensions = listOf("mp3", "wav")
+        for (ext in extensions) {
+            val relPath = CreatorAudioPackExporter.canonicalRelativePath(
+                chapter = shloka.chapter,
+                verse = shloka.verse,
+                stage = stage,
+                extension = ext
+            )
+            val fullUrl = "$baseUrl/$relPath"
+            val targetFile = File(persistentAudioDir, "hosted_ch${shloka.chapter}_v${shloka.verse}_${slug}.$ext")
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(fullUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 8_000
+                    readTimeout = 15_000
+                    instanceFollowRedirects = true
+                }
+                if (conn.responseCode == HttpURLConnection.HTTP_OK) {
+                    val bytes = conn.inputStream.use { it.readBytes() }
+                    if (bytes.size > 512) {
+                        val tmp = File(persistentAudioDir, "${targetFile.name}.${System.nanoTime()}.tmp")
+                        tmp.writeBytes(bytes)
+                        if (targetFile.exists()) targetFile.delete()
+                        if (!tmp.renameTo(targetFile)) {
+                            targetFile.writeBytes(bytes)
+                            tmp.delete()
+                        }
+                        val durationMs = extractMediaDurationMs(targetFile)
+                        cacheRepository.recordCachedAudio(
+                            cacheKey = stageCacheKey(shloka.id, stage, persona),
+                            shlokaId = shloka.id,
+                            chapter = shloka.chapter,
+                            verse = shloka.verse,
+                            stage = stage,
+                            persona = persona,
+                            file = targetFile,
+                            durationMs = durationMs,
+                            sampleRateHz = DEFAULT_PCM_SAMPLE_RATE
+                        )
+                        return@withContext targetFile
+                    }
+                }
+            } catch (e: Exception) {
+                Log.d(TAG, "Hosted audio fetch skipped for $fullUrl: ${e.message}")
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        null
+    }
+
+    private fun extractMediaDurationMs(file: File): Int {
+        if (file.extension.equals("wav", ignoreCase = true)) {
+            val wavMs = readWavHeaderInfo(file).durationMs
+            if (wavMs > 0) return wavMs
+        }
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toIntOrNull() ?: 0
+        } catch (_: Exception) {
+            0
+        } finally {
+            runCatching { retriever.release() }
+        }
     }
 
     /**

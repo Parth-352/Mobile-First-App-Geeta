@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Login
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.MusicOff
@@ -50,6 +51,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -182,6 +184,7 @@ fun SoundAndSettingsSheet(
     onUpdateDailyReminder: (Boolean, Int, Int) -> Unit,
     onTestReminder: () -> Unit,
     onClearLocalData: () -> Unit,
+    onOpenCreatorAudioStudio: () -> Unit,
     onExportDataBackup: () -> Unit,
     onDeleteCloudData: () -> Unit,
     onDeleteAccountPermanently: () -> Unit,
@@ -662,6 +665,24 @@ fun SoundAndSettingsSheet(
                     Spacer(Modifier.width(6.dp))
                     Text("वापर अटी", maxLines = 1)
                 }
+            }
+
+            FilledTonalButton(
+                onClick = onOpenCreatorAudioStudio,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("open_creator_audio_studio_button")
+            ) {
+                Icon(Icons.Filled.LibraryMusic, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    if (preferences.hostedAudioBaseUrl.isNotBlank()) {
+                        "ऑडिओ लायब्ररी व बल्क स्टुडिओ (जोडलेले ✓)"
+                    } else {
+                        "ऑडिओ लायब्ररी व बल्क स्टुडिओ (MP3 / ZIP)"
+                    }
+                )
             }
 
             OutlinedButton(

@@ -2,12 +2,14 @@ package com.example.viewmodel
 
 import android.app.Activity
 import android.content.Context
+import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.ads.AdConfig
 import com.example.ads.AdMobManager
+import com.example.audio.CreatorAudioPackExporter
 import com.example.audio.GitaStoryVoiceEngine
 import com.example.audio.IndianClassicalAmbientEngine
 import com.example.audio.OfflineVoiceFallbackException
@@ -50,8 +52,10 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 sealed interface DataUiState<out T> {
     data object Loading : DataUiState<Nothing>
@@ -70,11 +74,25 @@ data class VoiceUiState(
     val errorMessage: String? = null
 )
 
+data class BulkAudioGenState(
+    val isRunning: Boolean = false,
+    val totalClips: Int = 0,
+    val processedClips: Int = 0,
+    val generatedClips: Int = 0,
+    val skippedClips: Int = 0,
+    val failedClips: Int = 0,
+    val currentLabel: String = "",
+    val statusMessage: String? = null
+)
+
 data class GitaUiState(
     val selectedChapterFilter: Int? = null,
     val generatedShlokas: Map<String, ShlokaContent> = emptyMap(),
     val chapterPreviews: Map<Int, Map<Int, ShlokaPreview>> = emptyMap(),
     val cachedAudioShlokaIds: Set<String> = emptySet(),
+    val savedAudioClipsCount: Int = 0,
+    val savedAudioTotalBytes: Long = 0L,
+    val bulkAudioState: BulkAudioGenState = BulkAudioGenState(),
     val isLoadingChapterPreviews: Boolean = false,
     val isGeneratingShloka: Boolean = false,
     val loadingShlokaId: String? = null,
@@ -333,15 +351,21 @@ class GitaViewModel(
         // Silently pre-warm Stage 1 audio of the daily hero shloka once settled online so 1st tap is instant
         viewModelScope.launch {
             delay(1_200L)
-            if (networkMonitor.isCurrentlyOnline()) {
+            val prefs = preferences.value
+            if (networkMonitor.isCurrentlyOnline() &&
+                (!prefs.freeVoiceOnlyMode || prefs.hostedAudioBaseUrl.isNotBlank())
+            ) {
                 val daily = CuratedShlokaCatalog.curatedShlokas.firstOrNull() ?: return@launch
                 runCatching {
                     voiceEngine.prepareStageAudio(
                         shloka = daily,
                         stage = NarrationStage.SANSKRIT,
-                        persona = preferences.value.voicePersona
+                        persona = prefs.voicePersona,
+                        hostedAudioBaseUrl = prefs.hostedAudioBaseUrl,
+                        freeVoiceOnlyMode = prefs.freeVoiceOnlyMode
                     )
                 }
+                refreshSavedAudioSummary()
             }
         }
     }
@@ -662,9 +686,18 @@ class GitaViewModel(
 
     private fun prewarmStageAudioIfOnline(shloka: ShlokaContent, stage: NarrationStage) {
         if (!networkMonitor.isCurrentlyOnline()) return
-        val persona = preferences.value.voicePersona
+        val prefs = preferences.value
+        if (prefs.freeVoiceOnlyMode && prefs.hostedAudioBaseUrl.isBlank()) return
         viewModelScope.launch {
-            runCatching { voiceEngine.prepareStageAudio(shloka, stage, persona) }
+            runCatching {
+                voiceEngine.prepareStageAudio(
+                    shloka = shloka,
+                    stage = stage,
+                    persona = prefs.voicePersona,
+                    hostedAudioBaseUrl = prefs.hostedAudioBaseUrl,
+                    freeVoiceOnlyMode = prefs.freeVoiceOnlyMode
+                )
+            }
         }
     }
 
@@ -856,11 +889,16 @@ class GitaViewModel(
             if (!networkMonitor.isCurrentlyOnline() || _uiState.value.isGeneratingShloka) return@launch
             val nextRes = fetchOrLoadShlokaDeferred(chapter, nextVerse).await()
             nextRes.onSuccess { nextShloka ->
-                voiceEngine.prepareStageAudio(
-                    shloka = nextShloka,
-                    stage = NarrationStage.SANSKRIT,
-                    persona = preferences.value.voicePersona
-                )
+                val prefs = preferences.value
+                if (!prefs.freeVoiceOnlyMode || prefs.hostedAudioBaseUrl.isNotBlank()) {
+                    voiceEngine.prepareStageAudio(
+                        shloka = nextShloka,
+                        stage = NarrationStage.SANSKRIT,
+                        persona = prefs.voicePersona,
+                        hostedAudioBaseUrl = prefs.hostedAudioBaseUrl,
+                        freeVoiceOnlyMode = prefs.freeVoiceOnlyMode
+                    )
+                }
             }
         }
     }
@@ -1009,13 +1047,26 @@ class GitaViewModel(
             }
 
             AppAnalytics.track("voice_play_stage", "${shloka.id}_${stage.name}")
-            val audioResult = voiceEngine.prepareStageAudio(shloka, stage, persona)
+            val currentPrefs = preferences.value
+            val audioResult = voiceEngine.prepareStageAudio(
+                shloka = shloka,
+                stage = stage,
+                persona = persona,
+                hostedAudioBaseUrl = currentPrefs.hostedAudioBaseUrl,
+                freeVoiceOnlyMode = currentPrefs.freeVoiceOnlyMode
+            )
             audioResult.onSuccess { audioFile ->
                 // Pre-fetch the upcoming stage silently when online so transitions feel effortless
                 val nextStage = nextStageOf(stage)
-                if (nextStage != null && preferences.value.autoAdvanceStages && networkMonitor.isCurrentlyOnline()) {
+                if (nextStage != null && currentPrefs.autoAdvanceStages && networkMonitor.isCurrentlyOnline()) {
                     prefetchJob = viewModelScope.launch {
-                        voiceEngine.prepareStageAudio(shloka, nextStage, persona)
+                        voiceEngine.prepareStageAudio(
+                            shloka = shloka,
+                            stage = nextStage,
+                            persona = persona,
+                            hostedAudioBaseUrl = currentPrefs.hostedAudioBaseUrl,
+                            freeVoiceOnlyMode = currentPrefs.freeVoiceOnlyMode
+                        )
                     }
                 }
 
@@ -1895,6 +1946,300 @@ class GitaViewModel(
 
     fun setDarkSandhyaTheme(dark: Boolean) {
         viewModelScope.launch { preferencesRepository.setDarkSandhyaTheme(dark) }
+    }
+
+    // --- HOSTED AUDIO LIBRARY & CREATOR BULK AUDIO PACK STUDIO ---
+
+    private var bulkAudioJob: Job? = null
+
+    fun setHostedAudioBaseUrl(url: String) {
+        val cleaned = url.trim().trimEnd('/')
+        if (cleaned.isNotEmpty() && !cleaned.startsWith("https://", ignoreCase = true)) {
+            _uiState.update {
+                it.copy(
+                    snackbarMessage = "ऑडिओ लायब्ररी URL 'https://' ने सुरू होणारा असावा (उदा. https://pub-xxxx.r2.dev/gita_audio_library). [ERR-VALID]"
+                )
+            }
+            return
+        }
+        viewModelScope.launch {
+            preferencesRepository.setHostedAudioBaseUrl(cleaned)
+            AppAnalytics.track("hosted_audio_url_updated")
+            _uiState.update {
+                it.copy(
+                    snackbarMessage = if (cleaned.isBlank()) {
+                        "होस्टेड ऑडिओ URL काढला."
+                    } else {
+                        "होस्टेड ऑडिओ लायब्ररी सेव्ह झाली! आता प्ले करताना MP3 फाईल्स थेट लोड होतील."
+                    }
+                )
+            }
+        }
+    }
+
+    fun setFreeVoiceOnlyMode(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.setFreeVoiceOnlyMode(enabled)
+            AppAnalytics.track("free_voice_mode", enabled.toString())
+            _uiState.update {
+                it.copy(
+                    snackbarMessage = if (enabled) {
+                        "मोफत व्हॉइस मोड सुरू — होस्टेड MP3 किंवा मोफत डिव्हाइस आवाज वापरला जाईल (₹0 क्लाउड AI खर्च)."
+                    } else {
+                        "मृदू AI आवाज मोड सुरू केला."
+                    }
+                )
+            }
+        }
+    }
+
+    fun getAllLoadedShlokas(): List<ShlokaContent> {
+        return (CuratedShlokaCatalog.curatedShlokas + _uiState.value.generatedShlokas.values)
+            .distinctBy { it.id }
+            .sortedWith(compareBy<ShlokaContent> { it.chapter }.thenBy { it.verse })
+    }
+
+    fun refreshSavedAudioSummary() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val summary = CreatorAudioPackExporter.getSavedLibrarySummary(appContext)
+            _uiState.update {
+                it.copy(
+                    savedAudioClipsCount = summary.clipCount,
+                    savedAudioTotalBytes = summary.totalBytes
+                )
+            }
+        }
+    }
+
+    /**
+     * Generates missing shloka audio clips sequentially inside the app so the creator can
+     * download a properly named ZIP (`chXX/chX_vY_{sanskrit|meaning|story}.wav` + `manifest.json`)
+     * directly from their phone.
+     */
+    fun startInAppBulkAudioGeneration(chapterFilter: Int? = null) {
+        if (bulkAudioJob?.isActive == true) return
+        if (!networkMonitor.isCurrentlyOnline()) {
+            _uiState.update {
+                it.copy(snackbarMessage = "बल्क ऑडिओ तयार करण्यासाठी इंटरनेट आवश्यक आहे. [ERR-NET]")
+            }
+            return
+        }
+
+        val shlokas = getAllLoadedShlokas().let { all ->
+            if (chapterFilter != null) all.filter { it.chapter == chapterFilter } else all
+        }
+        if (shlokas.isEmpty()) {
+            _uiState.update {
+                it.copy(snackbarMessage = "निवडलेल्या अध्यायाचे श्लोक सध्या लोड नाहीत.")
+            }
+            return
+        }
+
+        val stages = listOf(
+            NarrationStage.SANSKRIT,
+            NarrationStage.MARATHI_MEANING,
+            NarrationStage.SEEKH_AND_EXAMPLES
+        )
+        val totalClips = shlokas.size * stages.size
+        val persona = preferences.value.voicePersona
+        val hostedBaseUrl = preferences.value.hostedAudioBaseUrl
+
+        bulkAudioJob = viewModelScope.launch {
+            var processed = 0
+            var generated = 0
+            var skipped = 0
+            var failed = 0
+
+            _uiState.update {
+                it.copy(
+                    bulkAudioState = BulkAudioGenState(
+                        isRunning = true,
+                        totalClips = totalClips,
+                        processedClips = 0,
+                        currentLabel = "बल्क ऑडिओ सुरू करत आहे...",
+                        statusMessage = null
+                    )
+                )
+            }
+
+            try {
+                for (shloka in shlokas) {
+                    for (stage in stages) {
+                        if (!isActive) break
+                        val relName = CreatorAudioPackExporter.canonicalRelativePath(
+                            chapter = shloka.chapter,
+                            verse = shloka.verse,
+                            stage = stage,
+                            extension = "wav"
+                        )
+                        _uiState.update {
+                            it.copy(
+                                bulkAudioState = it.bulkAudioState.copy(
+                                    currentLabel = relName
+                                )
+                            )
+                        }
+
+                        val alreadyCached = withContext(Dispatchers.IO) {
+                            voiceEngine.hasStageAudioCachedLocally(
+                                shlokaId = shloka.id,
+                                chapter = shloka.chapter,
+                                verse = shloka.verse,
+                                stage = stage,
+                                persona = persona
+                            )
+                        }
+                        if (alreadyCached) {
+                            skipped++
+                        } else {
+                            val res = voiceEngine.prepareStageAudio(
+                                shloka = shloka,
+                                stage = stage,
+                                persona = persona,
+                                hostedAudioBaseUrl = hostedBaseUrl,
+                                freeVoiceOnlyMode = false
+                            )
+                            if (res.isSuccess) {
+                                generated++
+                                // Gentle pacing respects free-tier RPM limits smoothly
+                                delay(950L)
+                            } else {
+                                failed++
+                                val err = res.exceptionOrNull()
+                                val explained = if (err != null) {
+                                    AppErrorTracker.explainAndTrack("बल्क ऑडिओ ($relName)", err)
+                                } else {
+                                    "क्लिप तयार होऊ शकली नाही."
+                                }
+                                if (explained.contains("[ERR-QUOTA]")) {
+                                    processed++
+                                    _uiState.update {
+                                        it.copy(
+                                            bulkAudioState = BulkAudioGenState(
+                                                isRunning = false,
+                                                totalClips = totalClips,
+                                                processedClips = processed,
+                                                generatedClips = generated,
+                                                skippedClips = skipped,
+                                                failedClips = failed,
+                                                currentLabel = "",
+                                                statusMessage = "दैनिक मोफत मर्यादा (Quota) पूर्ण झाली — $generated नवीन क्लिप्स सेव्ह झाल्या. आता ZIP डाउनलोड करा किंवा नंतर पुन्हा सुरू करा."
+                                            ),
+                                            snackbarMessage = explained
+                                        )
+                                    }
+                                    refreshSavedAudioSummary()
+                                    return@launch
+                                }
+                            }
+                        }
+
+                        processed++
+                        _uiState.update {
+                            it.copy(
+                                bulkAudioState = it.bulkAudioState.copy(
+                                    processedClips = processed,
+                                    generatedClips = generated,
+                                    skippedClips = skipped,
+                                    failedClips = failed
+                                )
+                            )
+                        }
+                    }
+                }
+
+                refreshSavedAudioSummary()
+                AppAnalytics.track("bulk_audio_completed", "gen=$generated")
+                _uiState.update {
+                    it.copy(
+                        bulkAudioState = BulkAudioGenState(
+                            isRunning = false,
+                            totalClips = totalClips,
+                            processedClips = processed,
+                            generatedClips = generated,
+                            skippedClips = skipped,
+                            failedClips = failed,
+                            currentLabel = "",
+                            statusMessage = "पूर्ण! नवीन: $generated • आधी सेव्ह: $skipped • अपयशी: $failed. आता ZIP डाउनलोड करू शकता."
+                        ),
+                        snackbarMessage = "बल्क ऑडिओ पूर्ण ($generated नवीन क्लिप्स सेव्ह)!"
+                    )
+                }
+            } catch (_: CancellationException) {
+                refreshSavedAudioSummary()
+                _uiState.update {
+                    it.copy(
+                        bulkAudioState = it.bulkAudioState.copy(
+                            isRunning = false,
+                            currentLabel = "",
+                            statusMessage = "थांबवले — आतापर्यंत सेव्ह झालेल्या क्लिप्स सुरक्षित आहेत."
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelInAppBulkAudioGeneration() {
+        bulkAudioJob?.cancel()
+        bulkAudioJob = null
+    }
+
+    fun exportShlokaCatalogToUri(uri: Uri) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val shlokas = getAllLoadedShlokas()
+                    val json = CreatorAudioPackExporter.buildShlokaCatalogJson(shlokas)
+                    appContext.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(json.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    } ?: error("फाईल लिहिण्यासाठी OutputStream उघडता आला नाही.")
+                    shlokas.size
+                }
+            }
+            result.onSuccess { count ->
+                AppAnalytics.track("shloka_catalog_exported", count.toString())
+                _uiState.update {
+                    it.copy(
+                        snackbarMessage = "$count श्लोकांचा JSON कॅटलॉग सेव्ह झाला! Google Cloud स्क्रिप्टमध्ये थेट वापरा."
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(snackbarMessage = AppErrorTracker.explainAndTrack("श्लोक JSON एक्सपोर्ट", err))
+                }
+            }
+        }
+    }
+
+    fun exportAudioPackZipToUri(uri: Uri) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    appContext.contentResolver.openOutputStream(uri)?.use { out ->
+                        CreatorAudioPackExporter.writeSavedAudioPackZip(appContext, out)
+                    } ?: error("ZIP फाईल लिहिण्यासाठी OutputStream उघडता आला नाही.")
+                }
+            }
+            result.onSuccess { stats ->
+                AppAnalytics.track("audio_pack_zip_exported", stats.clipCount.toString())
+                val mb = String.format(java.util.Locale.US, "%.2f", stats.totalBytes / (1024.0 * 1024.0))
+                _uiState.update {
+                    it.copy(
+                        snackbarMessage = if (stats.clipCount == 0) {
+                            "अद्याप कोणतीही ऑडिओ क्लिप सेव्ह नाही. आधी श्लोक ऐका किंवा बल्क जनरेट करा."
+                        } else {
+                            "${stats.clipCount} ऑडिओ फाईल्स ($mb MB) योग्य फोल्डर नावांसह ZIP मध्ये डाउनलोड झाल्या!"
+                        }
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(snackbarMessage = AppErrorTracker.explainAndTrack("ऑडिओ ZIP डाउनलोड", err))
+                }
+            }
+        }
     }
 
     fun updateDailyReminder(enabled: Boolean, hour: Int, minute: Int) {
